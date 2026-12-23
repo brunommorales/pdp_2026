@@ -485,12 +485,6 @@ def main():
     # ---- teste com o melhor estado
     for v, val in zip(model.weights, best["w"]):
         v.assign(val)
-    # pesos do melhor estado, so se pedido (explicabilidade: v2/xai/README.md)
-    _wout = os.environ.get("HCPA_WEIGHTS_OUT", "").strip()
-    if _wout and main_rank:
-        np.savez(_wout, epoca=best["epoch"], nomes=np.array([v.name for v in model.weights]),
-                 **{f"w{i:04d}": val for i, val in enumerate(best["w"])})
-        log(f"[pesos] melhor estado (epoca {best['epoch']}) salvo em {_wout}")
     w = win.begin()
     local = predict(te_x, te_idx)
     tw = w.end()

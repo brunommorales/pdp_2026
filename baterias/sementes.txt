@@ -1,0 +1,13 @@
+# 10 sementes aleatorias (os.urandom), sorteadas em 2026-11-10 para a bateria v2.
+# A linha k (k=0..9, sem contar comentarios) e a semente do run_k em TODAS as celulas:
+# desenho pareado entre abordagens, escalas, datasets e arquiteturas.
+1041121279
+818085774
+801798442
+326674815
+415623713
+221049690
+1181881967
+797684608
+341815665
+2056302809
