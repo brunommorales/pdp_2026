@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Gera os mapas de todas as versoes com pesos em v2/xai/pesos/ e roda a analise.
+#   sbatch -p ict-gh200 v2/xai/roda_mapas.srm        (1 GPU; ~1 min por versao em 190 olhos)
+#   TESTE=1 sbatch -p cpu_amd_dev ... v2/xai/roda_mapas.srm   (sem pesos, 2 olhos, CPU)
+#SBATCH -A avalgpu
+#SBATCH -J xai_mapas
+#SBATCH -N 1
+#SBATCH --gpus-per-node=1
+#SBATCH --cpus-per-gpu=12
+#SBATCH -t 02:00:00
+#SBATCH -o logs/xai_mapas_%j.out
+cd "${SLURM_SUBMIT_DIR}" || exit 1
+ARCH="$(uname -m)"
+export HCPA_V2_CACHE="/tmp/xai_${SLURM_JOB_ID}"              # nada no cache compartilhado
+mkdir -p "${HCPA_V2_CACHE}"
+trap 'rm -rf "${HCPA_V2_CACHE}"' EXIT
+SAIDA="${SAIDA:-v2/xai/saida}"
+echo "== $(hostname) ${SLURM_JOB_PARTITION} ${ARCH}  saida ${SAIDA}  $(date +%T)"
+FALHOU=0
+if [[ "${TESTE:-0}" == "1" ]]; then
+  for ap in pytorch_base hybrid_opt retfound_green; do
+    v2/tools/incontainer.sh pt python3 /v2/xai/mapas_pt.py --abordagem "${ap}" --sem_pesos --max_olhos 2 \
+      --saida "/${SAIDA}/mapas_${ap}_teste.npz" || FALHOU=1
+  done
+  v2/tools/incontainer.sh tf python3 /v2/xai/mapas_tf.py --abordagem tensorflow_base --sem_pesos --max_olhos 2 \
+    --saida "/${SAIDA}/mapas_tensorflow_base_teste.npz" || FALHOU=1
+else
+  for f in v2/xai/pesos/*; do
+    [[ -f "${f}" ]] || continue
+    b="$(basename "${f}")"; ap="${b%_*}"; arq="${b##*_}"; arq="${arq%%.*}"
+    fw=pt; [[ "${ap}" == tensorflow_* ]] && fw=tf
+    v2/tools/incontainer.sh "${fw}" python3 "/v2/xai/mapas_${fw}.py" --abordagem "${ap}" \
+      --pesos "/v2/xai/pesos/${b}" --saida "/${SAIDA}/mapas_${ap}_${arq}.npz" || FALHOU=1
+  done
+fi
+v2/tools/incontainer.sh pt python3 /v2/xai/analise.py --entrada "/${SAIDA}" || FALHOU=1
+echo "== fim $(date +%T) falhou=${FALHOU}"
+exit "${FALHOU}"

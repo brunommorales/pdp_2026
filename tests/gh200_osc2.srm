@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# VARIANTE de gh200_host.srm. Diagnostico do lado do host do PyTorch compilado + DDP: GH200 x H100 (mesmo script nas duas filas).
+#   sbatch -p ict-gh200 v2/tests/gh200_host.srm        sbatch -p ict-h100 v2/tests/gh200_host.srm
+# TRAVADAS PERIODICAS, parte 2. No GH200 o laco CPU + operacoes na GPU perde 9-12% em travadas a cada ~250-400 ms;
+# o laco so de CPU e limpo. Separa: (a) o driver trava o disparo dos kernels; (b) a CPU fica lenta quando a GPU
+# do mesmo modulo trabalha (divisao de potencia Grace/Hopper, trafego no NVLink-C2C).
+#   cuda_split      laco CPU + GPU, com o tempo da parte Python e da parte de disparo separados
+#   cpu_carga_mesmo laco so de CPU na Grace 0 enquanto OUTRO processo ocupa a GPU 0 (mesmo modulo)
+#   cpu_carga_outro laco so de CPU na Grace 0 enquanto outro processo ocupa a GPU 2 (outro modulo)
+#   cpu_sozinho     referencia; em todos, um amostrador le a frequencia dos nucleos 0-3 a cada 10 ms
+#SBATCH -A avalgpu
+#SBATCH -J gh200_osc2
+#SBATCH -N 1
+#SBATCH --gpus-per-node=4
+#SBATCH --cpus-per-gpu=12
+#SBATCH -t 00:30:00
+#SBATCH -o logs/gh200_osc2_%j.out
+cd "${SLURM_SUBMIT_DIR}" || exit 1
+T0=$(date +%s)
+ARCH="$(uname -m)"
+OUT="v2/results/gh200_host/osc2_${SLURM_JOB_PARTITION}_$(hostname)_${SLURM_JOB_ID}"
+mkdir -p "${OUT}"
+LOCAL="/tmp/gh200_host_${SLURM_JOB_ID}"
+mkdir -p "${LOCAL}/cc"
+rsync -a "v2/.cache/${ARCH}/" "${LOCAL}/cc/" 2>/dev/null || true
+export HCPA_V2_CACHE="${LOCAL}/cc"
+trap 'kill $(jobs -p) 2>/dev/null; rm -rf "${LOCAL}"' EXIT
+args_de() { ( source v2/approaches/_common.env; source "v2/approaches/$1.env"; printf '%q ' "${ENGINE_ARGS[@]}" ) }
+
+IFS=, read -r -a G <<< "${CUDA_VISIBLE_DEVICES}"
+{
+  echo "== $(hostname) ${SLURM_JOB_PARTITION} job ${SLURM_JOB_ID}  CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}  inicio $(date '+%F %T')"
+  echo "== nucleos do job: $(grep Cpus_allowed_list /proc/self/status | awk '{print $2}')"
+  for g in "${G[@]}"; do
+    bus="$(nvidia-smi -i "${g}" --query-gpu=pci.bus_id --format=csv,noheader 2>/dev/null | tr 'A-F' 'a-f')"
+    echo "   gpu ${g} ${bus} numa $(cat "/sys/bus/pci/devices/${bus: -12}/numa_node" 2>/dev/null)"
+  done
+  for d in /sys/devices/system/node/node*; do
+    [[ -s "${d}/cpulist" ]] && echo "   $(basename "${d}"): nucleos $(cat "${d}/cpulist")  mem $(grep MemTotal "${d}/meminfo" | awk '{print $4, $5}')  livre $(grep MemFree "${d}/meminfo" | awk '{print $4, $5}')"
+  done
+  echo "== ATS: uvm_ats_mode=$(cat /sys/module/nvidia_uvm/parameters/uvm_ats_mode 2>/dev/null) $(grep -i ats /proc/driver/nvidia/params 2>/dev/null | tr '\n' ' ') THP defrag=$(cat /sys/kernel/mm/transparent_hugepage/defrag 2>/dev/null)"
+  echo "== numa_balancing=$(cat /proc/sys/kernel/numa_balancing 2>/dev/null) THP=$(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null) pagina=$(getconf PAGESIZE)"
+  for c in $(grep Cpus_allowed_list /proc/self/status | awk '{print $2}' | tr ',' ' ' | sed 's/-[0-9]*//g'); do
+    echo "   cpu${c}: governor $(cat /sys/devices/system/cpu/cpu${c}/cpufreq/scaling_governor 2>/dev/null) freq $(cat /sys/devices/system/cpu/cpu${c}/cpufreq/scaling_cur_freq 2>/dev/null) max $(cat /sys/devices/system/cpu/cpu${c}/cpufreq/cpuinfo_max_freq 2>/dev/null)"
+  done
+  lscpu | grep -E "Model name|Socket|Core|Thread|NUMA node|L3|MHz" | head -14
+  nvidia-smi topo -m | head -8
+  echo "== processos mais ativos no no:"; ps -eo pid,user,psr,pcpu,comm --sort=-pcpu | head -12
+  echo "== carga: $(cat /proc/loadavg)"
+} | tee "${OUT}/cabecalho.txt"
+
+
+
+
+numa_gpu() { local bus; bus="$(nvidia-smi -i "$1" --query-gpu=pci.bus_id --format=csv,noheader | tr 'A-F' 'a-f')"; cat "/sys/bus/pci/devices/${bus: -12}/numa_node"; }
+nucleos_do_no() {
+  python3 - "$1" <<'PY'
+import sys
+def lista(t):
+    s = set()
+    for p in t.strip().split(","):
+        if p:
+            a, _, b = p.partition("-"); s.update(range(int(a), int(b or a) + 1))
+    return s
+job = lista(open("/proc/self/status").read().split("Cpus_allowed_list:")[1].split()[0])
+no = lista(open(f"/sys/devices/system/node/node{sys.argv[1]}/cpulist").read())
+print(",".join(map(str, sorted(job & no))))
+PY
+}
+N0=$(numa_gpu "${G[0]}"); C0=$(nucleos_do_no "${N0}")
+IFS=, read -r -a CC <<< "${C0}"
+MED="${CC[0]},${CC[1]},${CC[2]},${CC[3]}"; PRESO="${CC[-1]}"
+echo "== Grace da GPU ${G[0]}: nucleos ${C0}; laco em ${MED}; amostrador em ${PRESO}"
+E="v2/tools/incontainer.sh pt bash -c"
+freq() { ${E} "cd /v2 && env HCPA_ALVO=${MED} HCPA_PRESO=${PRESO} HCPA_MS=10 HCPA_SEG=$2 HCPA_NOME=$1 HCPA_SAIDA=/v2/${OUT#v2/} python3 /v2/tests/freq_cpu.py" > "${OUT}/$1.log" 2>&1; }
+carga() { ${E} "cd /v2 && env CUDA_VISIBLE_DEVICES=$2 HCPA_SEG=$3 python3 /v2/tests/carga_gpu.py" > "${OUT}/$1.log" 2>&1; }
+laco() { ${E} "cd /v2 && env CUDA_VISIBLE_DEVICES=${G[0]} HCPA_CUDA=$2 HCPA_CPUS=${MED} HCPA_SEG=12 HCPA_NOME=$1 HCPA_SAIDA=/v2/${OUT#v2/} python3 /v2/tests/oscila.py" > "${OUT}/$1.log" 2>&1; }
+mostra() { grep -hE "^\[(osc|freq|carga)\]|Traceback|Error" "$@" | cut -c1-600; }
+
+echo "=== cpu_sozinho $(date +%T)"
+( freq f_cpu_sozinho 16 ) & pf=$!; sleep 2; laco cpu_sozinho 0; wait $pf; mostra ${OUT}/cpu_sozinho.log ${OUT}/f_cpu_sozinho.log
+echo "=== cuda_split $(date +%T)"
+( freq f_cuda_split 16 ) & pf=$!; sleep 2; laco cuda_split 1; wait $pf; mostra ${OUT}/cuda_split.log ${OUT}/f_cuda_split.log
+echo "=== cpu_carga_mesmo (GPU ${G[0]} ocupada) $(date +%T)"
+( carga c_mesmo "${G[0]}" 30 ) & pc=$!; sleep 8; ( freq f_cpu_carga_mesmo 16 ) & pf=$!; sleep 2; laco cpu_carga_mesmo 0; wait $pf $pc
+mostra ${OUT}/cpu_carga_mesmo.log ${OUT}/f_cpu_carga_mesmo.log ${OUT}/c_mesmo.log
+echo "=== cpu_carga_outro (GPU ${G[2]} ocupada) $(date +%T)"
+( carga c_outro "${G[2]}" 30 ) & pc=$!; sleep 8; ( freq f_cpu_carga_outro 16 ) & pf=$!; sleep 2; laco cpu_carga_outro 0; wait $pf $pc
+mostra ${OUT}/cpu_carga_outro.log ${OUT}/f_cpu_carga_outro.log ${OUT}/c_outro.log
+echo "=== cuda_split_carga_outro (laco CPU+GPU 0 com a GPU ${G[2]} ocupada) $(date +%T)"
+( carga c_outro2 "${G[2]}" 30 ) & pc=$!; sleep 8; laco cuda_split_carga_outro 1; wait $pc
+mostra ${OUT}/cuda_split_carga_outro.log
+echo "== fim $(date +%T)"

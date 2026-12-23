@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# VARIANTE de gh200_host.srm. Diagnostico do lado do host do PyTorch compilado + DDP: GH200 x H100 (mesmo script nas duas filas).
+#   sbatch -p ict-gh200 v2/tests/gh200_host.srm        sbatch -p ict-h100 v2/tests/gh200_host.srm
+# TRAVADAS PERIODICAS do host. No GH200, a cada ~4-5 passos dois passos ganham +15-20 ms (periodo ~200 ms),
+# mesmo sem DDP, com lote 8 (GPU quase ociosa), com a coleta de lixo congelada e com outros alocadores.
+#   osc_cpu   laco so de CPU (sem CUDA) nos nucleos do job na Grace da GPU 0: travadas do SO / energia?
+#   osc_cuda  o mesmo laco + operacoes pequenas na GPU: travadas ligadas ao driver?
+#   *_smi100  com um nvidia-smi consultando a GPU a cada 100 ms ao lado (disputa com a NVML?)
+#   base_L8   o treino (1 processo, sem DDP, lote 8) sem monitor, com monitor a cada 500 ms e a cada 100 ms
+#SBATCH -A avalgpu
+#SBATCH -J gh200_osc
+#SBATCH -N 1
+#SBATCH --gpus-per-node=4
+#SBATCH --cpus-per-gpu=12
+#SBATCH -t 00:50:00
+#SBATCH -o logs/gh200_osc_%j.out
+cd "${SLURM_SUBMIT_DIR}" || exit 1
+T0=$(date +%s)
+ARCH="$(uname -m)"
+OUT="v2/results/gh200_host/osc_${SLURM_JOB_PARTITION}_$(hostname)_${SLURM_JOB_ID}"
+mkdir -p "${OUT}"
+LOCAL="/tmp/gh200_host_${SLURM_JOB_ID}"
+mkdir -p "${LOCAL}/cc"
+rsync -a "v2/.cache/${ARCH}/" "${LOCAL}/cc/" 2>/dev/null || true
+export HCPA_V2_CACHE="${LOCAL}/cc"
+trap 'kill $(jobs -p) 2>/dev/null; rm -rf "${LOCAL}"' EXIT
+args_de() { ( source v2/approaches/_common.env; source "v2/approaches/$1.env"; printf '%q ' "${ENGINE_ARGS[@]}" ) }
+
+IFS=, read -r -a G <<< "${CUDA_VISIBLE_DEVICES}"
+{
+  echo "== $(hostname) ${SLURM_JOB_PARTITION} job ${SLURM_JOB_ID}  CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}  inicio $(date '+%F %T')"
+  echo "== nucleos do job: $(grep Cpus_allowed_list /proc/self/status | awk '{print $2}')"
+  for g in "${G[@]}"; do
+    bus="$(nvidia-smi -i "${g}" --query-gpu=pci.bus_id --format=csv,noheader 2>/dev/null | tr 'A-F' 'a-f')"
+    echo "   gpu ${g} ${bus} numa $(cat "/sys/bus/pci/devices/${bus: -12}/numa_node" 2>/dev/null)"
+  done
+  for d in /sys/devices/system/node/node*; do
+    [[ -s "${d}/cpulist" ]] && echo "   $(basename "${d}"): nucleos $(cat "${d}/cpulist")  mem $(grep MemTotal "${d}/meminfo" | awk '{print $4, $5}')  livre $(grep MemFree "${d}/meminfo" | awk '{print $4, $5}')"
+  done
+  echo "== ATS: uvm_ats_mode=$(cat /sys/module/nvidia_uvm/parameters/uvm_ats_mode 2>/dev/null) $(grep -i ats /proc/driver/nvidia/params 2>/dev/null | tr '\n' ' ') THP defrag=$(cat /sys/kernel/mm/transparent_hugepage/defrag 2>/dev/null)"
+  echo "== numa_balancing=$(cat /proc/sys/kernel/numa_balancing 2>/dev/null) THP=$(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null) pagina=$(getconf PAGESIZE)"
+  for c in $(grep Cpus_allowed_list /proc/self/status | awk '{print $2}' | tr ',' ' ' | sed 's/-[0-9]*//g'); do
+    echo "   cpu${c}: governor $(cat /sys/devices/system/cpu/cpu${c}/cpufreq/scaling_governor 2>/dev/null) freq $(cat /sys/devices/system/cpu/cpu${c}/cpufreq/scaling_cur_freq 2>/dev/null) max $(cat /sys/devices/system/cpu/cpu${c}/cpufreq/cpuinfo_max_freq 2>/dev/null)"
+  done
+  lscpu | grep -E "Model name|Socket|Core|Thread|NUMA node|L3|MHz" | head -14
+  nvidia-smi topo -m | head -8
+  echo "== processos mais ativos no no:"; ps -eo pid,user,psr,pcpu,comm --sort=-pcpu | head -12
+  echo "== carga: $(cat /proc/loadavg)"
+} | tee "${OUT}/cabecalho.txt"
+
+
+
+smi() {   # intervalo_ms nome -> nvidia-smi em segundo plano (imprime o pid)
+  nvidia-smi --query-gpu=timestamp,index,utilization.gpu,power.draw --format=csv,noheader,nounits -lms "$1" \
+    > "${OUT}/gpu_$2.csv" 2>/dev/null & echo $!
+}
+roda() {   # nome  cvd  lote  smi_ms(0 = sem)  [env extra]
+  local nome=$1 cvd=$2 lote=$3 sm=$4 extra=${5:-} p=""
+  echo "=== ${nome}: [${cvd}] lote=${lote} nvidia-smi=${sm}ms ${extra}  $(date +%T)"
+  (( sm > 0 )) && p=$(smi "${sm}" "${nome}")
+  timeout 400 v2/tools/incontainer.sh pt bash -c "cd /v2 && env CUDA_VISIBLE_DEVICES=${cvd} HCPA_MODO=ctrl \
+      HCPA_LOTE=${lote} HCPA_NOME=${nome} HCPA_SAIDA=/v2/${OUT#v2/} OMP_NUM_THREADS=8 TORCHINDUCTOR_FX_GRAPH_CACHE=1 \
+      TORCHINDUCTOR_AUTOGRAD_CACHE=1 HCPA_PASSOS=200 ${extra} \
+      python3 -m torch.distributed.run --standalone --nproc_per_node 1 /v2/tests/gh200_host.py \
+      --approach hybrid_opt --data_dir /data/all-tfrec-v2 --results_dir /cc/tmp/res_${nome} --seed 1041121279 \
+      $(args_de hybrid_opt)" > "${OUT}/${nome}.log" 2>&1
+  [[ -n "${p}" ]] && kill "${p}" 2>/dev/null
+  grep -E "^\[res\]|Traceback|Error" "${OUT}/${nome}.log" | head -4
+}
+osc() {   # nome  cuda(0|1)  gpu  cpus  smi_ms
+  local p=""
+  echo "=== $1: cuda=$2 gpu=$3 cpus=$4 nvidia-smi=$5ms  $(date +%T)"
+  (( $5 > 0 )) && p=$(smi "$5" "$1")
+  timeout 120 v2/tools/incontainer.sh pt bash -c "cd /v2 && env CUDA_VISIBLE_DEVICES=$3 HCPA_CUDA=$2 HCPA_CPUS=$4 \
+      HCPA_NOME=$1 HCPA_SAIDA=/v2/${OUT#v2/} HCPA_SEG=12 python3 /v2/tests/oscila.py" > "${OUT}/$1.log" 2>&1
+  [[ -n "${p}" ]] && kill "${p}" 2>/dev/null
+  grep -E "^\[osc\]|Traceback|Error" "${OUT}/$1.log" | head -3
+}
+# nucleos do job em cada no NUMA de GPU (para os lacos so de CPU)
+nucleos_do_no() {
+  python3 - "$1" <<'PY'
+import os, sys
+def lista(t):
+    s = set()
+    for p in t.strip().split(","):
+        if p:
+            a, _, b = p.partition("-"); s.update(range(int(a), int(b or a) + 1))
+    return s
+job = lista(open("/proc/self/status").read().split("Cpus_allowed_list:")[1].split()[0])
+no = lista(open(f"/sys/devices/system/node/node{sys.argv[1]}/cpulist").read())
+print(",".join(map(str, sorted(job & no))))
+PY
+}
+numa_gpu() { local bus; bus="$(nvidia-smi -i "$1" --query-gpu=pci.bus_id --format=csv,noheader | tr 'A-F' 'a-f')"; cat "/sys/bus/pci/devices/${bus: -12}/numa_node"; }
+N0=$(numa_gpu "${G[0]}"); C0=$(nucleos_do_no "${N0}"); N2=$(numa_gpu "${G[2]}"); C2=$(nucleos_do_no "${N2}")
+echo "== GPU ${G[0]} no ${N0} nucleos ${C0}; GPU ${G[2]} no ${N2} nucleos ${C2}"
+[[ -z "${C0}" ]] && C0=$(grep Cpus_allowed_list /proc/self/status | awk '{print $2}' | cut -d, -f1 | awk -F- '{for(i=$1;i<=$2;i++) printf "%s%d",(i>$1?",":""),i}')
+
+osc osc_cpu_g0        0 "${G[0]}" "${C0}" 0
+osc osc_cuda_g0       1 "${G[0]}" "${C0}" 0
+osc osc_cpu_g0_smi100 0 "${G[0]}" "${C0}" 100
+osc osc_cuda_g0_smi100 1 "${G[0]}" "${C0}" 100
+osc osc_cpu_g2        0 "${G[2]}" "${C2}" 0
+roda base_sem_smi   "${G[0]}" 8 0
+roda base_smi500    "${G[0]}" 8 500
+roda base_smi100    "${G[0]}" 8 100
+roda base96_sem_smi "${G[0]}" 96 0
+echo "== fim $(date +%T)"

@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Estado do nvidia-powerd num no GH200 (so leitura).
+#SBATCH -A avalgpu
+#SBATCH -J gh200_pdest
+#SBATCH -N 1
+#SBATCH --gpus-per-node=1
+#SBATCH --cpus-per-gpu=2
+#SBATCH -t 00:03:00
+#SBATCH -o logs/gh200_pdest_%j.out
+echo "== $(hostname) $(date '+%F %T')"
+systemctl show nvidia-powerd.service -p ActiveState,SubState,Result,MainPID,ExecMainStatus,ActiveEnterTimestamp,InactiveEnterTimestamp,UnitFileState
+pgrep -a nvidia-powerd || echo "nvidia-powerd nao esta rodando"

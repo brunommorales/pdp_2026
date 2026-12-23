@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Reproducao da queda do clock da Grace em varios nos GH200 (um job por no, exclusivo), com:
+#   1. plataforma do no: fabricante/modelo/BIOS (DMI), driver, pacote e servico do nvidia-powerd, GPUs (VBIOS), cpufreq;
+#   2. condicoes curtas com o clock real (v2/tests/ciclos.py) no ultimo nucleo do modulo 0 e do modulo 1, o teto do cpufreq
+#      e as execucoes do daemon (schedstat a cada ~2 ms): parado; GPU 1 ocupada; GPU 0 ocupada (kernel de espera);
+#      GPU 0 com matmul BF16 (potencia real); GPU 0 em pulsos de 100 ms a cada 1 s;
+#   3. prova da fase (v2/tests/carga_fase.py): pulsos isolados de 100 ms posicionados em relacao a checagem de 2 s da
+#      thread de controle do daemon em repouso.
+#   for n in sdumont2nd30{11..35}; do sbatch -p ict-gh200 --nodelist=$n v2/tests/gh200_reproduz.srm; done
+# Saida: v2/results/gh200_host/reproduz/<no>_<job>/ (plataforma.json, eventos.txt, cargas.jsonl, fase.jsonl, sonda_n*.json,
+# resumo.json); consolidar com v2/tests/analisa_reproduz.py.
+#SBATCH -A avalgpu
+#SBATCH -J gh200_repro
+#SBATCH -N 1
+#SBATCH --exclusive
+#SBATCH -t 00:15:00
+#SBATCH -o logs/gh200_repro_%j.out
+cd "${SLURM_SUBMIT_DIR}" || exit 1
+OUT="v2/results/gh200_host/reproduz/$(hostname)_${SLURM_JOB_ID}"
+mkdir -p "${OUT}"
+trap 'touch "${OUT}/pare"; kill $(jobs -p) 2>/dev/null' EXIT
+P="$(pgrep -x nvidia-powerd | head -1)"
+CT=""; [ -n "${P}" ] && CT="$(ls "/proc/${P}/task" | grep -vx "${P}" | head -1)"
+IFS=, read -r -a G <<< "${CUDA_VISIBLE_DEVICES}"
+MODS=(); for g in "${G[@]}"; do
+  b="$(nvidia-smi -i "${g}" --query-gpu=pci.bus_id --format=csv,noheader | tr 'A-F' 'a-f')"; no="$(cat "/sys/bus/pci/devices/${b: -12}/numa_node")"
+  l="$(cat /sys/devices/system/node/node${no}/cpulist)"; MODS+=("${l##*-}")
+done
+python3 - "${OUT}" "${P}" "${CT}" "${MODS[@]}" <<'EOF'
+import glob, json, os, platform, subprocess, sys
+d, pid, ct, mods = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+sh = lambda c: subprocess.run(c, shell=True, capture_output=True, text=True).stdout.strip()
+def rd(p):
+    try:
+        return open(p).read().strip()
+    except OSError:
+        return None
+dmi = {k: rd(f"/sys/class/dmi/id/{k}") for k in ("sys_vendor", "product_name", "product_version", "product_family",
+       "product_sku", "board_vendor", "board_name", "board_version", "chassis_vendor", "chassis_type", "bios_vendor",
+       "bios_version", "bios_date", "bios_release")}
+btime = int([l.split()[1] for l in open("/proc/stat") if l.startswith("btime")][0])
+hids = {}
+for a in glob.glob("/sys/bus/acpi/devices/*"):
+    h = rd(f"{a}/hid") or ""
+    if h.startswith("NVDA"):
+        hids[h] = hids.get(h, 0) + 1
+thr = {}
+if pid:
+    for t in glob.glob(f"/proc/{pid}/task/*"):
+        run, _, n = map(int, open(f"{t}/schedstat").read().split())
+        thr[os.path.basename(t)] = dict(cpu_s=round(run / 1e9, 1), execucoes=n)
+info = dict(
+    no=platform.node(), kernel=platform.release(), boot_epoch=btime, dmi=dmi, acpi_nvda=hids,
+    soc=dict(id=rd("/sys/devices/soc0/soc_id"), rev=rd("/sys/devices/soc0/revision")),
+    driver=sh("nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1"),
+    pacote_powerd=sh("rpm -qf /usr/bin/nvidia-powerd 2>&1"),
+    servico=sh("systemctl show nvidia-powerd.service -p ActiveState,SubState,ExecMainStatus,ActiveEnterTimestamp,UnitFileState,UnitFilePreset | tr '\\n' ';'"),
+    powerd_pid=pid, powerd_controle=ct, powerd_threads=thr,
+    gpus=sh("nvidia-smi --query-gpu=index,name,pci.bus_id,vbios_version,inforom.img,power.default_limit,power.limit --format=csv,noheader").splitlines(),
+    cpufreq={n: dict(driver=rd(f"/sys/devices/system/cpu/cpu{n}/cpufreq/scaling_driver"),
+                     governor=rd(f"/sys/devices/system/cpu/cpu{n}/cpufreq/scaling_governor"),
+                     max=rd(f"/sys/devices/system/cpu/cpu{n}/cpufreq/scaling_max_freq"),
+                     cpuinfo_max=rd(f"/sys/devices/system/cpu/cpu{n}/cpufreq/cpuinfo_max_freq")) for n in mods},
+    ultimo_nucleo_modulo=mods)
+json.dump(info, open(f"{d}/plataforma.json", "w"), indent=1)
+print(f"== {info['no']}  {dmi['sys_vendor']} / {dmi['product_name']}  BIOS {dmi['bios_vendor']} {dmi['bios_version']} ({dmi['bios_date']})")
+print(f"   driver {info['driver']}; {info['pacote_powerd']}; servico {info['servico']}")
+print(f"   nvidia-powerd pid {pid}, controle {ct}, threads {thr}")
+print(f"   GPUs: {info['gpus']}")
+EOF
+# amostrador: execucoes de cada thread do daemon e teto do cpufreq do ultimo nucleo de cada modulo, a cada ~2 ms
+python3 - "${OUT}" "${P}" "${MODS[@]}" <<'EOF' &
+import glob, os, sys, time
+d, pid, mods = sys.argv[1], sys.argv[2], sys.argv[3:]
+tids = sorted(os.path.basename(t) for t in glob.glob(f"/proc/{pid}/task/*")) if pid else []
+fs = {t: os.open(f"/proc/{pid}/task/{t}/schedstat", os.O_RDONLY) for t in tids}
+caps = {n: os.open(f"/sys/devices/system/cpu/cpu{n}/cpufreq/scaling_max_freq", os.O_RDONLY) for n in mods}
+ult = {}
+with open(f"{d}/eventos.txt", "w", buffering=1) as f:
+    while not os.path.exists(f"{d}/pare"):
+        t = time.time()
+        for tid, fd in fs.items():
+            run, _, sl = map(int, os.pread(fd, 64, 0).split())
+            if tid in ult and sl != ult[tid][1]:
+                f.write(f"{t:.4f} powerd {tid} {run - ult[tid][0]} {sl - ult[tid][1]}\n")
+            ult[tid] = (run, sl)
+        for n, fd in caps.items():
+            v = int(os.pread(fd, 32, 0))
+            if ult.get(n) != v:
+                f.write(f"{t:.4f} teto{n} {v}\n")
+                ult[n] = v
+        time.sleep(0.002)
+EOF
+PA=$!
+PS=()
+for n in "${MODS[0]}" "${MODS[1]}"; do
+  HCPA_NUCLEO="${n}" HCPA_SEG=170 HCPA_NOME="sonda_n${n}" HCPA_SAIDA="${OUT}" python3 v2/tests/ciclos.py > /dev/null & PS+=($!)
+done
+agora() { python3 -c 'import time; print(f"{time.time():.4f}")'; }
+carga() {   # nome gpu modo duty periodo_ms seg
+  v2/tools/incontainer.sh pt bash -c "cd /v2 && env CUDA_VISIBLE_DEVICES=$2 HCPA_MODO=$3 HCPA_DUTY=$4 HCPA_PERIODO_MS=$5 \
+      HCPA_SEG=$6 HCPA_INICIO=0 python3 /v2/tests/carga_modos.py" 2>&1 | grep "\[carga\] {" | sed "s/\[carga\] {/{\"nome\": \"$1\", \"gpu\": \"$2\", /" >> "${OUT}/cargas.jsonl"
+}
+sleep 2
+a="$(agora)"; sleep 8; echo "{\"nome\": \"parado\", \"gpu\": \"-\", \"modo\": \"-\", \"inicio\": ${a}, \"fim\": $(agora), \"n\": 0}" >> "${OUT}/cargas.jsonl"
+carga "gpu${G[1]}_espera" "${G[1]}" espera 1 100 8; sleep 4
+carga "gpu${G[0]}_espera" "${G[0]}" espera 1 100 10; sleep 4
+carga "gpu${G[0]}_matmul" "${G[0]}" matmul 1 100 10; sleep 4
+carga "gpu${G[0]}_pulsos" "${G[0]}" pulso 0.1 1000 12; sleep 4
+cat "${OUT}/cargas.jsonl"
+if [ -n "${CT}" ]; then
+  v2/tools/incontainer.sh pt bash -c "cd /v2 && env CUDA_VISIBLE_DEVICES=${G[0]} HCPA_PID=${P} HCPA_TID=${CT} \
+      HCPA_OFFSETS=-0.2,-0.05,0,0.02,0.05,0.08,0.1,0.13,0.17,0.25,0.4,0.6,0.9 HCPA_REPET=2 HCPA_PULSO_MS=100 \
+      HCPA_SAIDA=/v2/${OUT#v2/}/fase.jsonl python3 /v2/tests/carga_fase.py" 2>&1 | grep "^\[fase\]"
+fi
+wait "${PS[@]}"
+touch "${OUT}/pare"; sleep 1; kill "${PA}" 2>/dev/null
+python3 v2/tests/analisa_reproduz.py "${OUT}"
+echo "== fim $(date +%T)"

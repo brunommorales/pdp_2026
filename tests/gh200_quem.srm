@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Quem baixa o teto do cpufreq (scaling_max_freq) da Grace quando a GPU do modulo trabalha? Lista o que roda no no
+# (servicos, processos de root, modulos do kernel, parametros do driver NVIDIA, configuracao do kernel) e acompanha o
+# teto do cpufreq e os processos que acordam enquanto a GPU 0 executa o kernel de espera.
+#   sbatch -p ict-gh200 v2/tests/gh200_quem.srm
+# Saida: v2/results/gh200_host/quem_<particao>_<no>_<job>/
+#SBATCH -A avalgpu
+#SBATCH -J gh200_quem
+#SBATCH -N 1
+#SBATCH --gpus-per-node=1
+#SBATCH --cpus-per-gpu=8
+#SBATCH -t 00:10:00
+#SBATCH -o logs/gh200_quem_%j.out
+cd "${SLURM_SUBMIT_DIR}" || exit 1
+OUT="v2/results/gh200_host/quem_${SLURM_JOB_PARTITION}_$(hostname)_${SLURM_JOB_ID}"
+mkdir -p "${OUT}"
+{
+  echo "== $(hostname) $(uname -r) $(date '+%F %T')"
+  echo "== servicos ativos"; systemctl list-units --type=service --state=running --no-pager --no-legend 2>&1
+  echo "== processos (todos os usuarios)"; ps -eo user,pid,ppid,pcpu,etime,comm,args --sort=-pcpu 2>&1 | head -120
+  echo "== modulos"; cat /proc/modules | awk '{print $1, $3, $4}'
+  echo "== /proc/driver/nvidia/params"; cat /proc/driver/nvidia/params 2>&1
+  echo "== /sys/module/nvidia/parameters"; for f in /sys/module/nvidia/parameters/*; do echo "$(basename "$f")=$(cat "$f" 2>/dev/null)"; done
+  echo "== configuracao do kernel"; grep -E "CONFIG_ACPI_(PROCESSOR|CPPC|CPU_FREQ|THERMAL)|CONFIG_CPU_FREQ_|CONFIG_ARM_CPPC|CONFIG_POWERCAP|CONFIG_DTPM|CONFIG_CPU_THERMAL|CONFIG_DEVFREQ_THERMAL|CONFIG_ACPI_POWER_METER|CONFIG_SENSORS_ACPI_POWER" /boot/config-"$(uname -r)" 2>&1
+  echo "== powercap"; ls -R /sys/class/powercap 2>&1 | head -40
+  echo "== cpufreq policy71"; ls -l /sys/devices/system/cpu/cpufreq/policy71/ 2>&1
+  echo "== resfriamento: tipos"; for d in /sys/class/thermal/cooling_device*; do cat "$d/type"; done | sort | uniq -c
+  echo "== /etc"; ls /etc | grep -iE "nvidia|power|tuned|geopm|dcgm|cpufreq|thermal" ; cat /etc/tuned/active_profile 2>/dev/null
+  ls /etc/nvidia* /etc/modprobe.d 2>/dev/null; grep -rh "options nvidia" /etc/modprobe.d 2>/dev/null
+  echo "== systemd timers"; systemctl list-timers --no-pager --no-legend 2>&1 | head
+} > "${OUT}/no.txt" 2>&1
+IFS=, read -r -a G <<< "${CUDA_VISIBLE_DEVICES}"
+bus="$(nvidia-smi -i "${G[0]}" --query-gpu=pci.bus_id --format=csv,noheader | tr 'A-F' 'a-f')"
+no="$(cat "/sys/bus/pci/devices/${bus: -12}/numa_node")"
+MOD=($(cat /sys/devices/system/node/node${no}/cpulist | tr '-' ' '))
+NUC="${MOD[1]}"
+# processos de root: tempo de CPU antes e depois de 12 s com a GPU ocupada -> quem acorda junto com a GPU
+ps -eo pid,user,cputimes,comm --no-headers > "${OUT}/ps_antes.txt" 2>/dev/null || ps -eo pid,user,time,comm --no-headers > "${OUT}/ps_antes.txt"
+( v2/tools/incontainer.sh pt bash -c "cd /v2 && env CUDA_VISIBLE_DEVICES=${G[0]} HCPA_MODO=espera HCPA_SEG=12 HCPA_INICIO=0 python3 /v2/tests/carga_modos.py" > "${OUT}/carga.log" 2>&1 ) &
+p=$!
+python3 - "${NUC}" "${OUT}/teto.txt" <<'EOF'
+import sys, time
+n, saida = sys.argv[1], sys.argv[2]
+f = f"/sys/devices/system/cpu/cpu{n}/cpufreq/scaling_max_freq"
+ult, t0, lin = None, time.time(), []
+while time.time() - t0 < 25:
+    v = open(f).read().strip()
+    if v != ult:
+        lin.append(f"{time.time() - t0:8.3f} {v}")
+        ult = v
+    time.sleep(0.005)
+open(saida, "w").write("\n".join(lin) + "\n")
+EOF
+wait "${p}"
+ps -eo pid,user,cputimes,comm --no-headers > "${OUT}/ps_depois.txt" 2>/dev/null || ps -eo pid,user,time,comm --no-headers > "${OUT}/ps_depois.txt"
+python3 - "${OUT}" <<'EOF'
+import sys
+d = sys.argv[1]
+def le(p):
+    r = {}
+    for l in open(p):
+        c = l.split(None, 3)
+        if len(c) == 4 and c[2].isdigit():
+            r[c[0]] = (c[1], int(c[2]), c[3].strip())
+    return r
+a, b = le(f"{d}/ps_antes.txt"), le(f"{d}/ps_depois.txt")
+dif = sorted(((b[p][1] - a[p][1], b[p][0], p, b[p][2]) for p in b if p in a and b[p][1] > a[p][1]), reverse=True)
+open(f"{d}/ps_acordaram.txt", "w").write("\n".join(f"{x[0]:4d}s {x[1]:10s} {x[2]:>8s} {x[3]}" for x in dif[:40]) + "\n")
+EOF
+echo "== mudancas do teto do nucleo ${NUC} (s desde o inicio, kHz)"; head -40 "${OUT}/teto.txt"
+echo "== processos que usaram CPU durante o teste"; cat "${OUT}/ps_acordaram.txt"

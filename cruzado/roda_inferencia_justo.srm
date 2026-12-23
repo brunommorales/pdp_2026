@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Comparacao justa entre bases: cada modelo (7 versoes x HCPA / DDR completa / DDR 9.350) avaliado
+# na validacao e no teste das duas bases; PyTorch no container pt, TensorFlow no container tf, e
+# as metricas (mesmo codigo do teste cruzado original) em saida/metricas_justo.json e RESULTADO_JUSTO.md.
+#   sbatch -p ict-gh200 [--dependency=afterok:<jobs de treino>] v2/cruzado/roda_inferencia_justo.srm
+#SBATCH -A avalgpu
+#SBATCH -J cruzj_inferencia
+#SBATCH -N 1
+#SBATCH --gpus-per-node=1
+#SBATCH --cpus-per-gpu=12
+#SBATCH --mem-per-cpu=6000M
+#SBATCH -t 02:00:00
+#SBATCH -o logs/cruzj_inferencia_%j.out
+cd "${SLURM_SUBMIT_DIR}" || exit 1
+export HCPA_V2_CACHE="${SLURM_TMPDIR:-/tmp}/cruzj_${SLURM_JOB_ID}"     # imagens decodificadas so no disco local
+mkdir -p "${HCPA_V2_CACHE}"
+trap 'rm -rf "${HCPA_V2_CACHE}"' EXIT
+echo "== $(hostname) ${SLURM_JOB_PARTITION} $(date +%T)  livre local: $(df -BG --output=avail "${HCPA_V2_CACHE}" | tail -1)"
+rc=0
+v2/tools/incontainer.sh pt python3 /v2/cruzado/inferencia_justo.py --pt --cache /cc/dados || rc=$?
+echo "== pt fim $(date +%T) rc=${rc}"
+v2/tools/incontainer.sh tf python3 /v2/cruzado/inferencia_justo.py --tf --cache /cc/dados || rc=$?
+echo "== tf fim $(date +%T) rc=${rc}"
+v2/tools/incontainer.sh pt python3 /v2/cruzado/inferencia_justo.py --metricas || rc=$?
+echo "== fim $(date +%T) rc=${rc}"
+exit ${rc}

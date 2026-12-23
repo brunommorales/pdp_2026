@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Perfil CPU/GPU do passo de treino com DDP, para explicar por que as versoes compiladas do
+# PyTorch escalam mal na GH200 (B2: hybrid_opt 0,54-0,56 x 0,92 na H100) com o NVLink
+# identico (diag_link: NV6, ~103 GB/s no all-reduce).
+#   sbatch -p gh200_dev v2/tests/perfil_ddp.srm      sbatch -p h100_dev v2/tests/perfil_ddp.srm
+# Usa o MESMO motor (v2/engine) e as MESMAS receitas (v2/approaches) da bateria, no HCPA,
+# com execucoes curtas (3 epocas x 40 passos). Nada da bateria e tocado: cache de
+# compilacao copiado para o disco local do no, resultados em v2/results/perfil_ddp/.
+#SBATCH -A avalgpu
+#SBATCH -J perfil_ddp
+#SBATCH -N 1
+#SBATCH --gpus-per-node=2
+#SBATCH --cpus-per-gpu=12
+#SBATCH -t 00:20:00
+#SBATCH -o logs/perfil_ddp_%j.out
+cd "${SLURM_SUBMIT_DIR}" || exit 1
+ARCH="$(uname -m)"
+OUT="v2/results/perfil_ddp/${SLURM_JOB_PARTITION}_$(hostname)_${SLURM_JOB_ID}"
+mkdir -p "${OUT}"
+LOCAL="/tmp/perfil_${SLURM_JOB_ID}"
+mkdir -p "${LOCAL}/cc"
+rsync -a "v2/.cache/${ARCH}/" "${LOCAL}/cc/" 2>/dev/null || true
+export HCPA_V2_CACHE="${LOCAL}/cc"
+trap 'rm -rf "${LOCAL}"' EXIT
+echo "== $(hostname) ${SLURM_JOB_PARTITION} GPUs ${CUDA_VISIBLE_DEVICES}  saida ${OUT}  inicio $(date +%T)"
+
+args_de() { ( source v2/approaches/_common.env; source "v2/approaches/$1.env"; printf '%q ' "${ENGINE_ARGS[@]}" ) }
+
+roda() {   # nome  n_gpus  abordagem  [nsys]
+  local nome=$1 ng=$2 ap=$3 prof=${4:-} pre=""
+  [[ -n "${prof}" ]] && pre="nsys profile -t cuda,nvtx,osrt -s cpu --python-sampling=true --cpuctxsw=process-tree --force-overwrite true -o /v2/${OUT#v2/}/${nome}"
+  echo "=== ${nome} (${ng} GPU, ${ap}${prof:+, nsys}) $(date +%T)"
+  timeout 240 v2/tools/incontainer.sh pt bash -c "cd /v2 && ${pre} python3 -m torch.distributed.run --standalone --nproc_per_node ${ng} \
+      /v2/engine/train_pt.py --approach ${ap} --data_dir /data/all-tfrec-v2 --dataset all-tfrec-v2 \
+      --results_dir /cc/tmp/res_${nome} --cache_dir /cc/tmp/dados --run_id 0 --seed 1041121279 \
+      --epochs 3 --lr_scale sqrt --max_steps 40 $(args_de "${ap}")" > "${OUT}/${nome}.log" 2>&1
+  echo "rc=$?"
+  grep -E "\[E00[0-9]|Traceback|Error|FAIL" "${OUT}/${nome}.log" | head -8
+}
+
+# 1) sem perfil: a queda de 1 para 2 GPUs ja aparece? (vazao por epoca no log, thr=)
+# (ordem por importancia: o hybrid_opt e o caso mais grave na GH200; limite de 4 min por execucao
+#  para um travamento nao consumir o job -- 13/11 uma GPU do 2044 travou e o job estourou)
+roda hybrid_opt_1g 1 hybrid_opt
+roda hybrid_opt_2g 2 hybrid_opt
+# 2) com perfil (CPU, GPU, NCCL, amostragem do Python), 2 GPUs
+roda nsys_hybrid_opt_2g 2 hybrid_opt nsys
+roda pytorch_opt_1g 1 pytorch_opt
+roda pytorch_opt_2g 2 pytorch_opt
+roda nsys_pytorch_opt_2g 2 pytorch_opt nsys
+# 3) all-reduce nos tamanhos dos gradientes
+echo "=== all-reduce $(date +%T)"
+v2/tools/incontainer.sh pt python3 -m torch.distributed.run --standalone --nproc_per_node 2 /v2/tests/diag_link.py 2>&1 | grep "\[diag\]"
+echo "== fim $(date +%T)"

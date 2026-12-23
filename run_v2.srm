@@ -1,0 +1,255 @@
+#!/usr/bin/env bash
+#SBATCH --job-name=hcpa2
+#SBATCH --output=logs/%x_%j.out
+#SBATCH --error=logs/%x_%j.err
+#
+# Job da bateria v2 no SDumont. Uma submissao = uma celula (abordagem x dataset x
+# n_gpus x arquitetura), com os runs RUN_START..RUN_END em sequencia.
+# Derivado de tools/sdumont/run.srm; mantem as guardas que ja custaram caro
+# (no degradado, IPv4 no rendezvous, pernode.sh no disco compartilhado, staging
+# local, idempotencia por final_test). O que mudou:
+#   - receita em v2/approaches/<abordagem>.env (motor unico por framework);
+#   - TensorFlow com UM processo por GPU (v2/engine/tf_launch.py) em todas as escalas;
+#   - cache de compilacao (Inductor/Triton/XLA) no disco COMPARTILHADO por
+#     arquitetura -- persiste entre jobs (antes: /tmp vazio do no, 21 recompilacoes);
+#   - escala do LR passada como ARGUMENTO explicito e gravada no CSV/meta;
+#   - energia somada entre nos dentro do motor (nao precisa mais de merge);
+#   - cache de imagens decodificadas no disco local do no, reaproveitado entre runs.
+#
+# Variaveis (sbatch --export=ALL,VAR=...):
+#   APPROACH   pytorch_base|pytorch_opt|tensorflow_base|tensorflow_opt|hybrid|hybrid_opt|retfound_green
+#   DATASET    all-tfrec-v2 (HCPA) | ddr_eyepacs
+#   NGPUS      1|2|3|4|6|8   (nos e GPUs por no vem do sbatch)
+#   RUN_START/RUN_END, EPOCHS (200), BASE_SEED (42)
+#   LR_SCALE   sqrt (default) | linear | none
+#   TAG_SUFFIX diretorio proprio para experimento avulso (NUNCA escreve na producao)
+#   EXTRA_ARGS argumentos extras do motor (ex.: "--max_steps 5" ou "--token_reduction 0")
+set -euo pipefail
+
+PROJECT_DIR="${PROJECT_DIR:-$(pwd)}"
+APPROACH="${APPROACH:?defina APPROACH}"
+DATASET="${DATASET:-all-tfrec-v2}"
+NGPUS="${NGPUS:-1}"
+RUN_START="${RUN_START:-0}"
+RUN_END="${RUN_END:-0}"
+EPOCHS="${EPOCHS:-200}"
+BASE_SEED="${BASE_SEED:-42}"
+LR_SCALE="$(printf '%s' "${LR_SCALE:-sqrt}" | tr '[:upper:]' '[:lower:]')"
+EXTRA_ARGS="${EXTRA_ARGS:-}"
+ARCH="$(uname -m)"
+SIF_DIR="${PROJECT_DIR}/containers/${ARCH}"
+V2="${PROJECT_DIR}/v2"
+
+RECIPE="${V2}/approaches/${APPROACH}.env"
+[[ -f "${RECIPE}" ]] || { echo "[FAIL] receita ausente: ${RECIPE}"; exit 90; }
+# shellcheck source=/dev/null
+source "${V2}/approaches/_common.env"
+# shellcheck source=/dev/null
+source "${RECIPE}"
+case "${FRAMEWORK}" in
+  pt) SIF="${SIF_DIR}/hcpa-pt.sif"; SITE_DIR="${SIF_DIR}/site-pt"; ENTRY=/v2/engine/train_pt.py ;;
+  tf) SIF="${SIF_DIR}/hcpa-tf.sif"; SITE_DIR="${SIF_DIR}/site-tf"; ENTRY=/v2/engine/train_tf.py ;;
+  *) echo "[FAIL] FRAMEWORK invalido em ${RECIPE}"; exit 90 ;;
+esac
+LDEXTRA_DIR="${SIF_DIR}/ldextra"
+[[ -f "${SIF}" && -d "${SITE_DIR}" ]] || { echo "[FAIL] container/dependencias ausentes em ${SIF_DIR}"; exit 91; }
+SIF_ARCH="$(singularity exec "${SIF}" uname -m 2>/dev/null || echo desconhecida)"
+[[ "${SIF_ARCH}" == "${ARCH}" ]] || { echo "[FAIL] container ${SIF_ARCH} != no ${ARCH}"; exit 91; }
+
+NNODES="${SLURM_JOB_NUM_NODES:-1}"
+GPUS_PER_NODE=$(( NGPUS / NNODES ))
+(( GPUS_PER_NODE * NNODES == NGPUS )) || { echo "[FAIL] NGPUS=${NGPUS} nao divide por NNODES=${NNODES}"; exit 92; }
+
+# Guarda de no degradado (power cap baixo nao e sinalizado pelo SLURM). Sem `| head`
+# (SIGPIPE + pipefail derrubava o job com log vazio -- ver run.srm).
+PWR_RAW="$(nvidia-smi --query-gpu=power.limit --format=csv,noheader,nounits 2>/dev/null || true)"
+PWR_LIMIT="${PWR_RAW%%$'\n'*}"; PWR_LIMIT="${PWR_LIMIT%%.*}"; PWR_LIMIT="${PWR_LIMIT// /}"
+if [[ "${PWR_LIMIT}" =~ ^[0-9]+$ ]] && (( PWR_LIMIT < ${HCPA_MIN_POWER_LIMIT:-300} )); then
+  echo "[FAIL] no degradado: power cap ${PWR_LIMIT}W em $(hostname)"; exit 97
+fi
+GPU_RAW="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null || true)"
+GPU_MODEL="$(printf '%s' "${GPU_RAW%%$'\n'*}" | tr '[:upper:] ' '[:lower:]-' | tr -cd 'a-z0-9-')"
+
+TAG="${GPU_MODEL:-gpu}_${NGPUS}gpu_${DATASET}"
+[[ "${LR_SCALE}" != "sqrt" ]] && TAG="${TAG}_lr${LR_SCALE}"
+[[ -n "${TAG_SUFFIX:-}" ]] && TAG="${TAG}_$(printf '%s' "${TAG_SUFFIX}" | tr -cd 'a-zA-Z0-9-')"
+RESULTS_REL="${RESULTS_ROOT:-results}/${APPROACH}/${TAG}"     # bateria: RESULTS_ROOT=bateria/B<n>_<N>gpu
+mkdir -p "${V2}/${RESULTS_REL}" "${PROJECT_DIR}/logs"
+
+echo "=== HCPA v2 / SDumont ========================================"
+echo " job=${SLURM_JOB_ID:-local} arch=${ARCH} gpu=${GPU_MODEL} power_cap=${PWR_LIMIT:-?}W"
+echo " approach=${APPROACH} (${FRAMEWORK}) dataset=${DATASET} epochs=${EPOCHS} lr_scale=${LR_SCALE}"
+echo " nodes=${NNODES} x ${GPUS_PER_NODE} gpu = ${NGPUS} gpus  runs=${RUN_START}..${RUN_END}"
+echo " results=v2/${RESULTS_REL}"
+echo "=============================================================="
+
+# ---------------------------------------------------------------- staging ---
+SRC_DATA="${PROJECT_DIR}/data/${DATASET}"
+[[ -d "${SRC_DATA}" ]] || { echo "[FAIL] dataset ausente: ${SRC_DATA}"; exit 94; }
+LOCAL_ROOT="${SLURM_TMPDIR:-/tmp}/hcpa2_${SLURM_JOB_ID:-$$}"
+NEED_MB=$(( $(du -sm "${SRC_DATA}" | cut -f1) * 11 + 4096 ))  # tfrec + cache uint8 (DDR a 392 px ~47 GB)
+STAGED_DIR="${SRC_DATA}"
+if srun -N"${NNODES}" --ntasks-per-node=1 bash -c "
+      set -e
+      free=\$(df -Pm '$(dirname "${LOCAL_ROOT}")' | awk 'NR==2{print \$4}')
+      [ \"\$free\" -gt ${NEED_MB} ] || { echo \"[\$(hostname)] sem espaco local (\${free}MB < ${NEED_MB}MB)\"; exit 1; }
+      mkdir -p '${LOCAL_ROOT}/${DATASET}' '${LOCAL_ROOT}/cache' '${LOCAL_ROOT}/weights'
+      rsync -a --size-only '${SRC_DATA}/' '${LOCAL_ROOT}/${DATASET}/'
+      rsync -a '${PROJECT_DIR}/weights_cache/' '${LOCAL_ROOT}/weights/'
+      echo \"[\$(hostname)] staging ok\"
+   "; then
+  STAGED_DIR="${LOCAL_ROOT}/${DATASET}"
+  WEIGHTS_DIR="${LOCAL_ROOT}/weights"
+  CACHE_DIR="${LOCAL_ROOT}/cache"
+else
+  echo "[FAIL] staging local falhou (dado, pesos e cache decodificado precisam de disco local)"; exit 94
+fi
+
+# Cache de compilacao PERSISTENTE, por arquitetura, no disco compartilhado (CC_SHARED).
+# O job NUNCA escreve nele direto: varios jobs compilando ao mesmo tempo escreviam o
+# mesmo .best_config do autotune do Inductor e o JSON saia corrompido ("Extra data"),
+# derrubando o torch.compile (smoke pytorch_opt/H100/DDR, 10/11/2026). Agora cada no
+# copia o compartilhado para o disco local (CC_DIR), compila escrevendo SO no local e,
+# ao fim de cada run, devolve apenas arquivos NOVOS com rsync (temp + rename: nunca
+# deixa arquivo pela metade no compartilhado).
+CC_SHARED="${HCPA_V2_CC_DIR:-${V2}/.cache/${ARCH}}"
+mkdir -p "${CC_SHARED}"/{inductor,triton,xla,tmp}
+CC_DIR="${LOCAL_ROOT}/cc"
+srun -N"${NNODES}" --ntasks-per-node=1 bash -c "mkdir -p '${CC_DIR}' && rsync -a '${CC_SHARED}/' '${CC_DIR}/'" \
+  || echo "[WARN] copia do cache de compilacao falhou; compila do zero"
+cc_devolve() {
+  srun -N"${NNODES}" --ntasks-per-node=1 bash -c \
+    "rsync -a --ignore-existing --exclude='tmp/' '${CC_DIR}/' '${CC_SHARED}/'" 2>/dev/null \
+    || echo "[WARN] devolucao do cache de compilacao falhou (sem efeito no resultado)"
+}
+
+# ------------------------------------------------------------- rendezvous ---
+readarray -t HOSTS < <(scontrol show hostnames "${SLURM_NODELIST:-$(hostname)}" 2>/dev/null || hostname)
+ipv4() { local a; a="$(getent ahostsv4 "$1" 2>/dev/null | awk '{print $1; exit}')"
+         [[ -n "${a}" ]] || a="$(getent hosts "$1" 2>/dev/null | awk '$1 !~ /:/ {print $1; exit}')"
+         printf '%s' "${a:-$1}"; }
+MASTER_ADDR="$(ipv4 "${HOSTS[0]}")"
+case "${MASTER_ADDR}" in *:*) echo "[FAIL] MASTER_ADDR=${MASTER_ADDR} nao e IPv4"; exit 94 ;; esac
+HOST_IPS=""
+for h in "${HOSTS[@]}"; do HOST_IPS="${HOST_IPS:+${HOST_IPS},}$(ipv4 "${h}")"; done
+
+SHARED_ROOT="${PROJECT_DIR}/.jobtmp/${SLURM_JOB_ID:-$$}"
+PERNODE_SH="${SHARED_ROOT}/pernode_v2.sh"
+mkdir -p "${SHARED_ROOT}"
+trap 'rm -rf "${SHARED_ROOT}"' EXIT
+# SNAPSHOT DO MOTOR. O job inteiro usa a copia feita AQUI, montada so-leitura em
+# /v2/engine. Sem isso, editar v2/engine/ com um job rodando muda o codigo no meio
+# do treino -- e o autograph do TF rele o fonte do disco ao tracar: um smoke morreu
+# com "closure mismatch / NameError" exatamente assim. Cada run guarda o tar do
+# codigo que de fato rodou (engine_snapshot.tgz), para proveniencia.
+ENGINE_SNAP="${SHARED_ROOT}/engine"
+rm -rf "${ENGINE_SNAP}"; cp -r "${V2}/engine" "${ENGINE_SNAP}"; rm -rf "${ENGINE_SNAP}/__pycache__"
+cat > "${PERNODE_SH}" <<'PERNODE'
+set -euo pipefail
+NODE_RANK="${SLURM_NODEID:-0}"
+TMP="${LOCAL_ROOT}/r${RUN_ID}_n${NODE_RANK}"
+mkdir -p "${TMP}"
+if [[ "${FRAMEWORK}" == "tf" ]]; then
+  LAUNCH=(python3 /v2/engine/tf_launch.py --nproc "${GPUS_PER_NODE}" --node_rank "${NODE_RANK}"
+          --hosts "${HOST_IPS}" --base_port "${TF_BASE_PORT}" -- "${ENTRY}")
+elif (( NNODES > 1 )); then
+  LAUNCH=(torchrun --nnodes="${NNODES}" --nproc_per_node="${GPUS_PER_NODE}" --node_rank="${NODE_RANK}"
+          --rdzv_backend=c10d --rdzv_id="${SLURM_JOB_ID:-0}${RUN_ID}"
+          --rdzv_endpoint="${MASTER_ADDR}:${MASTER_PORT}" "${ENTRY}")
+elif (( GPUS_PER_NODE > 1 )); then
+  LAUNCH=(torchrun --standalone --nproc_per_node="${GPUS_PER_NODE}" "${ENTRY}")
+else
+  LAUNCH=(python3 "${ENTRY}")
+fi
+THREADS="${SLURM_CPUS_PER_GPU:-12}"
+exec singularity exec --nv --cleanenv \
+  --bind "${PROJECT_DIR}/v2:/v2" \
+  --bind "${ENGINE_SNAP}:/v2/engine:ro" \
+  --bind "${PROJECT_DIR}:/hcpa:ro" \
+  --bind "${STAGED_DIR}:/data:ro" \
+  --bind "${WEIGHTS_DIR}:/w" \
+  --bind "${CACHE_DIR}:/tmp/hcpa_cache" \
+  --bind "${TMP}:/tmp/hcpa" \
+  --bind "${CC_DIR}:/cc" \
+  --bind "${SITE_DIR}:/opt/site:ro" --bind "${LDEXTRA_DIR}:/opt/ldextra:ro" \
+  --pwd /v2 \
+  --env TMPDIR=/tmp/hcpa --env TMP=/tmp/hcpa --env TEMP=/tmp/hcpa --env HOME=/tmp/hcpa \
+  --env MPLCONFIGDIR=/tmp/hcpa --env XDG_CACHE_HOME=/tmp/hcpa \
+  --env PYTHONPATH="/opt/site:/v2/engine" \
+  --env HF_HOME=/w/hf --env HF_HUB_OFFLINE=1 --env KERAS_HOME=/w/keras --env HCPA_WEIGHTS_DIR=/w \
+  --env TORCHINDUCTOR_CACHE_DIR=/cc/inductor --env TRITON_CACHE_DIR=/cc/triton \
+  --env TORCHINDUCTOR_FX_GRAPH_CACHE=1 --env TORCHINDUCTOR_AUTOGRAD_CACHE=1 \
+  --env TRITON_LIBCUDA_PATH=/opt/ldextra \
+  --env LD_LIBRARY_PATH="/opt/ldextra:/usr/local/cuda/compat/lib:/usr/local/nvidia/lib64" \
+  --env CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-}" \
+  --env TF_CPP_MIN_LOG_LEVEL=2 --env KERAS_BACKEND=tensorflow \
+  --env TF_NUM_INTEROP_THREADS="${THREADS}" --env TF_NUM_INTRAOP_THREADS="${THREADS}" \
+  --env TF_XLA_FLAGS="${HCPA_TF_XLA_FLAGS:---tf_xla_persistent_cache_directory=/cc/xla}" \
+  --env OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}" \
+  --env NCCL_DEBUG="${NCCL_DEBUG:-WARN}" \
+  --env HCPA_ENERGY_ALL_VISIBLE_GPUS=1 --env HCPA_UTIL_ALL_GPUS=1 \
+  --env HCPA_GPU_SAMPLE_MS="${HCPA_GPU_SAMPLE_MS:-}" \
+  --env HCPA_IDLE_SECONDS="${HCPA_IDLE_SECONDS:-10}" \
+  --env HCPA_LOG_LR_STEPS="${HCPA_LOG_LR_STEPS:-1}" \
+  --env HCPA_NODE_ID="${NODE_RANK}" \
+  --env HCPA_WEIGHTS_OUT="${HCPA_WEIGHTS_OUT:-}" \
+  --env MASTER_ADDR="${MASTER_ADDR}" --env MASTER_PORT="${MASTER_PORT}" \
+  "${SIF}" \
+  bash -c "[ -f /etc/shinit_v2 ] && . /etc/shinit_v2 >/dev/null 2>&1; exec ${LAUNCH[*]} ${ARGS_STR}"
+PERNODE
+
+# SEEDS_FILE: sementes da bateria (linha k = run_k; comentarios '#' ignorados).
+# Sem ele, BASE_SEED + RUN_ID (smokes e testes).
+SEEDS_FILE="${SEEDS_FILE:-}"
+FALHOU=0
+for RUN_ID in $(seq "${RUN_START}" "${RUN_END}"); do
+  if [[ -n "${SEEDS_FILE}" ]]; then
+    RUN_SEED="$(grep -v '^\s*#' "${SEEDS_FILE}" | sed -n "$(( RUN_ID + 1 ))p" | tr -cd '0-9')"
+    [[ -n "${RUN_SEED}" ]] || { echo "[FAIL] sem semente para run ${RUN_ID} em ${SEEDS_FILE}"; exit 95; }
+  else
+    RUN_SEED=$(( BASE_SEED + RUN_ID ))
+  fi
+  RUN_DIR_REL="${RESULTS_REL}/run_${RUN_ID}"
+  if grep -hq ",final_test," "${V2}/${RUN_DIR_REL}"/*.csv 2>/dev/null; then
+    echo "--- run ${RUN_ID} ja completo -> pulando"; continue
+  fi
+  # TRAVA POR RUN. Um job duplicado (p.ex. ressubmissao com o squeue fora do ar) veria
+  # este run "incompleto" e apagaria o diretorio que outro job ainda esta escrevendo.
+  LOCK="${V2}/${RUN_DIR_REL}/.lock"
+  if [[ -f "${LOCK}" ]]; then
+    DONO="$(cat "${LOCK}" 2>/dev/null || true)"
+    if [[ -n "${DONO}" && "${DONO}" != "${SLURM_JOB_ID:-$$}" ]] && squeue -h -j "${DONO}" 2>/dev/null | grep -q .; then
+      echo "--- run ${RUN_ID} em execucao pelo job ${DONO} -> pulando"; continue
+    fi
+  fi
+  rm -rf "${V2:?}/${RUN_DIR_REL}"; mkdir -p "${V2}/${RUN_DIR_REL}"
+  echo "${SLURM_JOB_ID:-$$}" > "${LOCK}"
+  # Portas por job e por run, em faixas separadas (sem colisao entre jobs vizinhos).
+  MASTER_PORT=$(( 15000 + (${SLURM_JOB_ID:-0} % 500) * 10 + RUN_ID ))
+  TF_BASE_PORT=$(( 20000 + (${SLURM_JOB_ID:-0} % 400) * 100 + RUN_ID * 10 ))
+  RUN_ARGS=( --approach "${APPROACH}" --data_dir /data --dataset "${DATASET}"
+             --results_dir "/v2/${RUN_DIR_REL}" --cache_dir /tmp/hcpa_cache
+             --run_id "${RUN_ID}" --seed "${RUN_SEED}" --epochs "${EPOCHS}" --lr_scale "${LR_SCALE}"
+             "${ENGINE_ARGS[@]}" )
+  # shellcheck disable=SC2206
+  [[ -n "${EXTRA_ARGS}" ]] && RUN_ARGS+=( ${EXTRA_ARGS} )
+  ARGS_STR="$(printf '%q ' "${RUN_ARGS[@]}")"
+  printf '%s\n' "${RUN_ARGS[*]}" > "${V2}/${RUN_DIR_REL}/args.txt"
+  tar -czf "${V2}/${RUN_DIR_REL}/engine_snapshot.tgz" -C "${SHARED_ROOT}" engine
+  export ARGS_STR ENTRY SIF NNODES GPUS_PER_NODE MASTER_ADDR MASTER_PORT TF_BASE_PORT HOST_IPS FRAMEWORK \
+         STAGED_DIR WEIGHTS_DIR CACHE_DIR CC_DIR SITE_DIR LDEXTRA_DIR PROJECT_DIR RUN_ID LOCAL_ROOT ENGINE_SNAP
+  echo "--- run ${RUN_ID} (seed ${RUN_SEED}) -------------------------------"
+  # Uma falha NAO interrompe os runs seguintes do bloco (com set -e, um run que aborta de
+  # forma reprodutivel matava o resto do bloco e quebrava o desenho pareado).
+  if srun -N"${NNODES}" --ntasks-per-node=1 --kill-on-bad-exit=1 --label bash "${PERNODE_SH}"; then
+    echo "--- run ${RUN_ID} concluido"
+  else
+    echo "[FAIL] run ${RUN_ID} terminou com erro; seguindo para o proximo"; FALHOU=1
+  fi
+  rm -f "${LOCK}"
+  cc_devolve
+done
+
+srun -N"${NNODES}" --ntasks-per-node=1 rm -rf "${LOCAL_ROOT}" 2>/dev/null || true
+echo "fim. resultados em v2/${RESULTS_REL}"
+exit "${FALHOU:-0}"

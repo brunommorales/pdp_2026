@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Exclui a alternativa "o firmware avisa o kernel por ACPI (_PPC/notificacao de desempenho) e o kernel baixa o teto":
+# se fosse isso, cada mudanca do teto (scaling_max_freq) do modulo 0 viria com uma interrupcao ACPI (SCI/GED).
+# Conta as interrupcoes ACPI e as mudancas do teto do nucleo 71 com a GPU 0 parada (12 s) e ocupada (12 s).
+#   sbatch -p ict-gh200 v2/tests/gh200_acpi.srm
+#SBATCH -A avalgpu
+#SBATCH -J gh200_acpi
+#SBATCH -N 1
+#SBATCH --exclusive
+#SBATCH -t 00:10:00
+#SBATCH -o logs/gh200_acpi_%j.out
+cd "${SLURM_SUBMIT_DIR}" || exit 1
+OUT="v2/results/gh200_host/acpi_${SLURM_JOB_PARTITION}_$(hostname)_${SLURM_JOB_ID}"
+mkdir -p "${OUT}"
+echo "== $(hostname) $(date '+%F %T')"
+echo "== linhas de /proc/interrupts com ACPI/GED/SCI"; grep -iE "acpi|ged|sci" /proc/interrupts | cut -c1-12,1460- | head
+grep -iE "acpi|ged|sci" /proc/interrupts | awk '{print $1, $NF, $(NF-1)}' | tee "${OUT}/linhas.txt"
+python3 - "${OUT}" <<'EOF' &
+import os, re, sys, time
+d = sys.argv[1]
+def acpi():
+    tot = {}
+    for l in open("/proc/interrupts"):
+        if re.search(r"acpi|ged|sci", l, re.I):
+            c = l.split()
+            tot[c[0]] = sum(int(x) for x in c[1:] if x.isdigit())
+    return tot
+fd = os.open("/sys/devices/system/cpu/cpu71/cpufreq/scaling_max_freq", os.O_RDONLY)
+t0, ult, lin = time.time(), None, []
+a0 = acpi()
+while time.time() - t0 < 30 and not os.path.exists(f"{d}/pare"):
+    v = int(os.pread(fd, 32, 0))
+    a = acpi()
+    tot = sum(a.values())
+    if (v, tot) != ult:
+        lin.append(f"{time.time() - t0:7.3f} teto={v} acpi={tot} " + " ".join(f"{k}{a[k] - a0.get(k, 0)}" for k in a))
+        ult = (v, tot)
+    time.sleep(0.01)
+open(f"{d}/serie.txt", "w").write("\n".join(lin) + "\n")
+EOF
+PA=$!
+sleep 12
+echo "== GPU 0 ocupada (kernel de espera) a partir de 12 s"
+v2/tools/incontainer.sh pt bash -c "cd /v2 && env CUDA_VISIBLE_DEVICES=0 HCPA_MODO=espera HCPA_SEG=12 HCPA_INICIO=0 python3 /v2/tests/carga_modos.py" 2>&1 | grep "\[carga\]"
+wait "${PA}"
+python3 - "${OUT}" <<'EOF'
+import sys
+d = sys.argv[1]
+s = [l.split() for l in open(f"{d}/serie.txt") if l.strip()]
+ev = [(float(x[0]), int(x[1].split("=")[1]), int(x[2].split("=")[1])) for x in s]
+for nome, a, b in (("GPU 0 parada", 0, 12), ("GPU 0 ocupada", 12, 30)):
+    j = [e for e in ev if a <= e[0] < b]
+    tetos = sum(1 for p, q in zip(ev[:-1], ev[1:]) if a <= q[0] < b and q[1] != p[1])
+    ac = (j[-1][2] - j[0][2]) if len(j) > 1 else 0
+    print(f"{nome}: mudancas do teto {tetos}, interrupcoes ACPI {ac}, teto minimo {min((e[1] for e in j), default=None)}")
+EOF
+echo "== fim $(date +%T)"

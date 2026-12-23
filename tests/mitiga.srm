@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Mitigacao do gargalo de host da GH200 no PyTorch compilado + DDP (artigo PDP 2027, secao IV-C).
+# CvT-13 opt. (hybrid_opt), HCPA, 2 GPUs, 5 epocas x 48 passos; mesmo motor (v2/tests/mitiga.py so
+# troca UMA configuracao e chama train_pt.py). Bracos, nesta ordem:
+#   um_1        1 GPU (referencia)
+#   ctrl_2      2 GPUs como na bateria
+#   noopt_2     torch._dynamo optimize_ddp = False
+#   bucket_2    DDP com um balde so (bucket_cap_mb = 256)
+#   cg_2        CUDA graphs no Inductor
+#   membind_2   numactl --cpunodebind/--membind no no NUMA da propria GPU
+#   ctrl_2b     2 GPUs como na bateria (deriva entre o inicio e o fim do job)
+# Mede a vazao das epocas 2-4 (log do motor) e a utilizacao de cada GPU (nvidia-smi a cada 0,5 s).
+#   sbatch -p gh200_dev --exclude="$(grep -o '^sdumont[0-9a-z]*' logs/nos_degradados.txt | paste -sd,)" v2/tests/mitiga.srm
+#SBATCH -A avalgpu
+#SBATCH -J mitiga
+#SBATCH -N 1
+#SBATCH --gpus-per-node=2
+#SBATCH --cpus-per-gpu=12
+#SBATCH -t 00:20:00
+#SBATCH -o logs/mitiga_%j.out
+cd "${SLURM_SUBMIT_DIR}" || exit 1
+T0=$(date +%s)
+ARCH="$(uname -m)"
+AP="${AP:-hybrid_opt}"
+OUT="v2/results/mitiga/${SLURM_JOB_PARTITION}_$(hostname)_${SLURM_JOB_ID}"
+mkdir -p "${OUT}"
+LOCAL="/tmp/mitiga_${SLURM_JOB_ID}"
+mkdir -p "${LOCAL}/cc"
+rsync -a "v2/.cache/${ARCH}/" "${LOCAL}/cc/" 2>/dev/null || true
+export HCPA_V2_CACHE="${LOCAL}/cc"
+trap 'kill $(jobs -p) 2>/dev/null; rm -rf "${LOCAL}"' EXIT
+ARGS="$( (source v2/approaches/_common.env; source "v2/approaches/${AP}.env"; printf '%q ' "${ENGINE_ARGS[@]}") )"
+
+# --- mapa GPU -> no NUMA da CPU (indices de CUDA_VISIBLE_DEVICES, como o Slurm entregou)
+IFS=, read -r -a CVD <<< "${CUDA_VISIBLE_DEVICES}"
+NUMA=()
+for g in "${CVD[@]}"; do
+  bus="$(nvidia-smi -i "${g}" --query-gpu=pci.bus_id --format=csv,noheader 2>/dev/null | tr 'A-F' 'a-f')"
+  n="$(cat "/sys/bus/pci/devices/${bus: -12}/numa_node" 2>/dev/null || echo -1)"
+  NUMA+=("${n}")
+  echo "gpu ${g} ${bus} numa ${n}" >> "${OUT}/mapa.txt"
+done
+NUMA_LISTA="$(IFS=,; echo "${NUMA[*]}")"
+CVD_TROCA="${CVD[1]},${CVD[0]}"
+{
+  echo "== $(hostname) ${SLURM_JOB_PARTITION} ${AP}  CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}  NUMA das GPUs ${NUMA_LISTA}  inicio $(date +%T)"
+  echo "== nucleos do job: $(grep Cpus_allowed_list /proc/self/status | awk '{print $2}')"
+  for d in /sys/devices/system/node/node*; do
+    [[ -s "${d}/cpulist" ]] && echo "   $(basename "${d}"): nucleos $(cat "${d}/cpulist")"
+  done
+  nvidia-smi topo -m | head -6
+} | tee "${OUT}/cabecalho.txt"
+
+
+roda() {   # nome  n_gpus  modo  cvd
+  local nome=$1 ng=$2 modo=$3 cvd=$4
+  if (( $(date +%s) - T0 > 960 )); then echo "=== ${nome}: PULADO (sem tempo no job)"; return; fi
+  echo "ng=${ng} modo=${modo} cvd=${cvd}" > "${OUT}/braco_${nome}.txt"
+  echo "=== ${nome}: ${ng} GPU(s) modo=${modo:-controle} CUDA_VISIBLE_DEVICES=${cvd}  $(date +%T)"
+  nvidia-smi --query-gpu=timestamp,index,utilization.gpu,power.draw --format=csv,noheader,nounits -lms 500 \
+    > "${OUT}/gpu_${nome}.csv" 2>/dev/null &
+  local p_gpu=$!
+  timeout 150 v2/tools/incontainer.sh pt bash -c "cd /v2 && env CUDA_VISIBLE_DEVICES=${cvd} HCPA_MITIGA=${modo} \
+      HCPA_BIND_NUMA=${NUMA_LISTA} OMP_NUM_THREADS=8 HCPA_ENERGY_ALL_VISIBLE_GPUS=1 HCPA_UTIL_ALL_GPUS=1 \
+      python3 -m torch.distributed.run --standalone --nproc_per_node ${ng} /v2/tests/mitiga.py \
+      --approach ${AP} --data_dir /data/all-tfrec-v2 --dataset all-tfrec-v2 \
+      --results_dir /cc/tmp/res_${nome} --cache_dir /cc/tmp/dados --run_id 0 --seed 1041121279 \
+      --epochs 5 --lr_scale sqrt --max_steps 48 ${ARGS}" > "${OUT}/${nome}.log" 2>&1
+  echo "rc=$?"
+  kill "${p_gpu}" 2>/dev/null; wait "${p_gpu}" 2>/dev/null
+  grep -E "\[mitiga\]|\[E00[0-9]|Traceback|Error" "${OUT}/${nome}.log" | head -9
+}
+
+roda um_1      1 ""           "${CVD[0]}"
+roda ctrl_2    2 ""           "${CUDA_VISIBLE_DEVICES}"
+roda noopt_2   2 noopt        "${CUDA_VISIBLE_DEVICES}"
+roda bucket_2  2 bucket       "${CUDA_VISIBLE_DEVICES}"
+roda cg_2      2 cudagraphs   "${CUDA_VISIBLE_DEVICES}"
+roda membind_2 2 membind      "${CUDA_VISIBLE_DEVICES}"
+roda ctrl_2b   2 ""           "${CUDA_VISIBLE_DEVICES}"
+echo "== resumo $(date +%T)"
+for f in "${OUT}"/*.log; do n=$(basename "$f" .log); echo "$n $(grep -oE "\[E00[2-4]/5\].*thr=[0-9]+" "$f" | grep -oE "thr=[0-9]+" | tr -d "thr=" | paste -sd" ")"; done | tee "${OUT}/RESUMO.txt"
+echo "== fim $(date +%T)"

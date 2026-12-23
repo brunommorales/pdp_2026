@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# Por que o RANK 0 atrasa nas versoes PyTorch compiladas com DDP (v2/results/perfil_ddp/
+# ACHADOS_PERFIL.txt, secoes 4-6)? O perfil mostrou o mecanismo (a thread principal do rank 0
+# espera o backward da CPU: 69 ms na GH200 x 31 ms na H100; a outra GPU espera no all-reduce),
+# a telemetria foi descartada (A/B, secao 9), mas nao POR QUE o rank 0. O codigo da bateria nao
+# prende os processos a nenhuma CPU: cada rank pode rodar em qualquer nucleo do job, inclusive
+# na CPU Grace de outra GPU. Este teste separa as duas explicacoes que sobram:
+#
+#   um     1 GPU (referencia no mesmo no)
+#   ctrl   2 GPUs como na bateria (sem fixar)
+#   fixa   2 GPUs, cada rank preso aos nucleos da CPU da propria GPU (v2/tests/fixa_cpu.py)
+#   troca  2 GPUs sem fixar, ordem das GPUs invertida (o rank 0 dirige a outra GPU fisica)
+#
+# Leitura: se "fixa" recupera a escala (2 GPUs ~1,8x a vazao de 1), a causa e o
+# posicionamento das threads/memoria longe da GPU; em "troca", se a GPU sem trabalho passa a
+# ser a outra GPU fisica, o problema segue o PAPEL de rank 0; se fica na mesma, segue o LUGAR
+# (aquela GPU / aquela CPU Grace). Mede: vazao por epoca (log do motor), utilizacao e potencia
+# de cada GPU (nvidia-smi a cada 0,5 s), em que no NUMA rodam as threads de cada rank (ps a
+# cada 2 s) e onde esta a memoria de cada rank (/proc/<pid>/numa_maps).
+# Mesmo motor (v2/engine, sem mudanca: fixa_cpu.py so chama train_pt.py), mesma receita da
+# bateria (hybrid_opt; AP=pytorch_opt para a outra), HCPA, 5 epocas x 48 passos (epoca inteira
+# com 2 GPUs), mesmas variaveis de ambiente do run_v2.srm (OMP_NUM_THREADS=8 etc.).
+# Ordem por importancia; cada execucao tem no maximo 150 s e nenhuma comeca depois de 16 min
+# (as filas *_dev tem limite de 20 min).
+#   sbatch -p gh200_dev --exclude="$(grep -o '^sdumont[0-9a-z]*' logs/nos_degradados.txt | paste -sd,)" v2/tests/rank0.srm
+#SBATCH -A avalgpu
+#SBATCH -J rank0
+#SBATCH -N 1
+#SBATCH --gpus-per-node=2
+#SBATCH --cpus-per-gpu=12
+#SBATCH -t 00:20:00
+#SBATCH -o logs/rank0_%j.out
+cd "${SLURM_SUBMIT_DIR}" || exit 1
+T0=$(date +%s)
+ARCH="$(uname -m)"
+AP="${AP:-hybrid_opt}"
+OUT="v2/results/rank0/${SLURM_JOB_PARTITION}_$(hostname)_${SLURM_JOB_ID}"
+mkdir -p "${OUT}"
+LOCAL="/tmp/rank0_${SLURM_JOB_ID}"
+mkdir -p "${LOCAL}/cc"
+rsync -a "v2/.cache/${ARCH}/" "${LOCAL}/cc/" 2>/dev/null || true
+export HCPA_V2_CACHE="${LOCAL}/cc"
+trap 'kill $(jobs -p) 2>/dev/null; rm -rf "${LOCAL}"' EXIT
+ARGS="$( (source v2/approaches/_common.env; source "v2/approaches/${AP}.env"; printf '%q ' "${ENGINE_ARGS[@]}") )"
+
+# --- mapa GPU -> no NUMA da CPU (indices de CUDA_VISIBLE_DEVICES, como o Slurm entregou)
+IFS=, read -r -a CVD <<< "${CUDA_VISIBLE_DEVICES}"
+NUMA=()
+for g in "${CVD[@]}"; do
+  bus="$(nvidia-smi -i "${g}" --query-gpu=pci.bus_id --format=csv,noheader 2>/dev/null | tr 'A-F' 'a-f')"
+  n="$(cat "/sys/bus/pci/devices/${bus: -12}/numa_node" 2>/dev/null || echo -1)"
+  NUMA+=("${n}")
+  echo "gpu ${g} ${bus} numa ${n}" >> "${OUT}/mapa.txt"
+done
+NUMA_LISTA="$(IFS=,; echo "${NUMA[*]}")"
+CVD_TROCA="${CVD[1]},${CVD[0]}"
+{
+  echo "== $(hostname) ${SLURM_JOB_PARTITION} ${AP}  CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}  NUMA das GPUs ${NUMA_LISTA}  inicio $(date +%T)"
+  echo "== nucleos do job: $(grep Cpus_allowed_list /proc/self/status | awk '{print $2}')"
+  for d in /sys/devices/system/node/node*; do
+    [[ -s "${d}/cpulist" ]] && echo "   $(basename "${d}"): nucleos $(cat "${d}/cpulist")"
+  done
+  nvidia-smi topo -m | head -6
+} | tee "${OUT}/cabecalho.txt"
+
+amostra_threads() {   # arquivo: "t rank pid tid cpu %cpu nome" a cada 2 s
+  while :; do
+    t="$(date +%s.%N)"
+    for p in $(pgrep -u "${USER}" -f "fixa_cpu.py"); do
+      lr="$(tr '\0' '\n' < "/proc/${p}/environ" 2>/dev/null | sed -n 's/^LOCAL_RANK=//p')"
+      [[ -n "${lr}" ]] || continue
+      ps -L -o tid=,psr=,pcpu=,comm= -p "${p}" 2>/dev/null | awk -v t="${t}" -v r="${lr}" -v p="${p}" '{print t, r, p, $1, $2, $3, $4}'
+    done
+    sleep 2
+  done
+}
+memoria_numa() {      # arquivo: paginas por no NUMA de cada rank, 70 s depois do inicio
+  sleep 70
+  for p in $(pgrep -u "${USER}" -f "fixa_cpu.py"); do
+    lr="$(tr '\0' '\n' < "/proc/${p}/environ" 2>/dev/null | sed -n 's/^LOCAL_RANK=//p')"
+    [[ -n "${lr}" ]] || continue
+    echo "rank ${lr} $(awk '{for (i = 1; i <= NF; i++) if ($i ~ /^N[0-9]+=/) {split($i, a, "="); n[a[1]] += a[2]}}
+                           END {for (k in n) printf "%s=%d ", k, n[k]}' "/proc/${p}/numa_maps" 2>/dev/null)"
+  done
+}
+
+roda() {   # nome  n_gpus  bind(0/1)  cvd
+  local nome=$1 ng=$2 bind=$3 cvd=$4
+  if (( $(date +%s) - T0 > 960 )); then echo "=== ${nome}: PULADO (sem tempo no job)"; return; fi
+  echo "ng=${ng} bind=${bind} cvd=${cvd}" > "${OUT}/braco_${nome}.txt"
+  echo "=== ${nome}: ${ng} GPU(s) bind=${bind} CUDA_VISIBLE_DEVICES=${cvd}  $(date +%T)"
+  nvidia-smi --query-gpu=timestamp,index,utilization.gpu,power.draw --format=csv,noheader,nounits -lms 500 \
+    > "${OUT}/gpu_${nome}.csv" 2>/dev/null &
+  local p_gpu=$!
+  amostra_threads > "${OUT}/thr_${nome}.txt" 2>/dev/null &
+  local p_thr=$!
+  memoria_numa > "${OUT}/numa_${nome}.txt" 2>/dev/null &
+  local p_mem=$!
+  timeout 150 v2/tools/incontainer.sh pt bash -c "cd /v2 && env CUDA_VISIBLE_DEVICES=${cvd} HCPA_BIND=${bind} \
+      HCPA_BIND_NUMA=$([[ ${cvd} == "${CVD_TROCA}" ]] && echo "${NUMA[1]},${NUMA[0]}" || echo "${NUMA_LISTA}") \
+      OMP_NUM_THREADS=8 HCPA_ENERGY_ALL_VISIBLE_GPUS=1 HCPA_UTIL_ALL_GPUS=1 \
+      python3 -m torch.distributed.run --standalone --nproc_per_node ${ng} /v2/tests/fixa_cpu.py \
+      --approach ${AP} --data_dir /data/all-tfrec-v2 --dataset all-tfrec-v2 \
+      --results_dir /cc/tmp/res_${nome} --cache_dir /cc/tmp/dados --run_id 0 --seed 1041121279 \
+      --epochs 5 --lr_scale sqrt --max_steps 48 ${ARGS}" > "${OUT}/${nome}.log" 2>&1
+  echo "rc=$?"
+  kill "${p_gpu}" "${p_thr}" "${p_mem}" 2>/dev/null
+  wait "${p_gpu}" "${p_thr}" "${p_mem}" 2>/dev/null
+  grep -E "\[fixa_cpu\]|\[E00[0-9]|Traceback|Error" "${OUT}/${nome}.log" | head -9
+}
+
+roda um_1    1 0 "${CVD[0]}"
+roda ctrl_1  2 0 "${CUDA_VISIBLE_DEVICES}"
+roda fixa_1  2 1 "${CUDA_VISIBLE_DEVICES}"
+roda troca_1 2 0 "${CVD_TROCA}"
+roda ctrl_2  2 0 "${CUDA_VISIBLE_DEVICES}"
+roda fixa_2  2 1 "${CUDA_VISIBLE_DEVICES}"
+roda troca_2 2 0 "${CVD_TROCA}"
+echo "== resumo $(date +%T)"
+v2/tools/incontainer.sh pt python3 /v2/tests/resume_rank0.py "/v2/${OUT#v2/}" 2>&1 | grep -v "SINGULARITYENV_HOME" \
+  | tee "${OUT}/RESUMO.txt"
+echo "== fim $(date +%T)"

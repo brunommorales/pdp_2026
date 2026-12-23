@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Diagnostico do caminho GPU-GPU dentro de um no (fila de desenvolvimento, 2 GPUs).
+#   sbatch -p gh200_dev v2/tests/diag_link.srm      sbatch -p h100_dev v2/tests/diag_link.srm
+#SBATCH -A avalgpu
+#SBATCH -J diag_link
+#SBATCH -N 1
+#SBATCH --gpus-per-node=2
+#SBATCH --cpus-per-gpu=8
+#SBATCH -t 00:15:00
+#SBATCH -o logs/diag_link_%x_%j.out
+cd "${SLURM_SUBMIT_DIR}" || exit 1
+echo "== no $(hostname)  particao ${SLURM_JOB_PARTITION}  GPUs ${CUDA_VISIBLE_DEVICES}"
+nvidia-smi -L
+echo "== nvidia-smi topo -m (tipo de ligacao entre as GPUs alocadas)"
+nvidia-smi topo -m
+echo "== nvidia-smi nvlink --status (GPU 0)"
+nvidia-smi nvlink --status -i 0 2>&1 | head -30
+echo "== nvidia-smi -q (fabric/nvlink)"
+nvidia-smi -q 2>&1 | grep -i -E "Product Name|Bus Id|Fabric|State|Clique|Cluster UUID" | sort | uniq -c | head -20
+echo "== benchmark NCCL (mesmo container do treino)"
+COMPLETO="logs/diag_link_completo_${SLURM_JOB_ID}.log"
+v2/tools/incontainer.sh pt env NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,GRAPH,ENV \
+  python3 -m torch.distributed.run --standalone --nproc_per_node 2 /v2/tests/diag_link.py > "${COMPLETO}" 2>&1
+echo "rc=$?  (log completo: ${COMPLETO})"
+grep -E "\[diag\]|Traceback|Error" "${COMPLETO}"
+echo "== transportes do NCCL"
+grep -o -E "via [A-Za-z0-9/_]+|Using network [A-Za-z0-9_]+|NVLS [a-z ]+[0-9]*|MNNVL [0-9]" "${COMPLETO}" | sort | uniq -c

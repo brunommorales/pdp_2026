@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Por que o clock da Grace cai quando a GPU do mesmo modulo trabalha? No exclusivo (os 4 modulos sao do job).
+# Duas rodadas das mesmas condicoes (v2/tests/gh200_energia_rodada.sh):
+#   padrao  regulador do no (performance) + treino real no fim
+#   alto    srun --cpu-freq=High: o Slurm troca o regulador para userspace com minimo = maximo = 3,40 GHz
+# Condicoes: GPU parada; GPU ocupada sem gastar energia (kernel de espera); matmul em 25%, 50% e 100% do tempo;
+# copias CPU<->GPU pela C2C; CPU cheia com a GPU parada; CPU cheia + matmul; matmul na GPU de outro modulo.
+#   sbatch -p ict-gh200 v2/tests/gh200_energia.srm
+# Saida: v2/results/gh200_host/energia_<particao>_<no>_<job>/
+#SBATCH -A avalgpu
+#SBATCH -J gh200_energia
+#SBATCH -N 1
+#SBATCH --exclusive
+#SBATCH --mem=0
+#SBATCH -t 00:55:00
+#SBATCH -o logs/gh200_energia_%j.out
+cd "${SLURM_SUBMIT_DIR}" || exit 1
+OUT="v2/results/gh200_host/energia_${SLURM_JOB_PARTITION}_$(hostname)_${SLURM_JOB_ID}"
+mkdir -p "${OUT}"
+ARCH="$(uname -m)"
+LOCAL="/tmp/gh200_energia_${SLURM_JOB_ID}"
+mkdir -p "${LOCAL}/cc"
+rsync -a "v2/.cache/${ARCH}/" "${LOCAL}/cc/" 2>/dev/null || true
+export HCPA_V2_CACHE="${LOCAL}/cc"
+trap 'rm -rf "${LOCAL}"' EXIT
+echo "== $(hostname) job ${SLURM_JOB_ID} $(date '+%F %T')"
+srun -N1 -n1 -c "${SLURM_CPUS_ON_NODE}" --gpus=4 --cpu-bind=none bash v2/tests/gh200_energia_rodada.sh padrao "${OUT}" 1
+srun -N1 -n1 -c "${SLURM_CPUS_ON_NODE}" --gpus=4 --cpu-bind=none --cpu-freq=High \
+     bash v2/tests/gh200_energia_rodada.sh alto "${OUT}" 0
+echo "== depois das rodadas: $(cat /sys/devices/system/cpu/cpu71/cpufreq/scaling_governor)"
+echo "== fim $(date +%T)"

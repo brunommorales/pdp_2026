@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Prova temporal: a queda do clock da Grace segue as execucoes do nvidia-powerd? No mesmo eixo de tempo:
+#   - quando a GPU trabalha (inicio/fim de cada carga, v2/tests/carga_modos.py);
+#   - quando o daemon executa (/proc/<pid>/task/<tid>/schedstat lido a cada ~2 ms; legivel por qualquer usuario);
+#   - o teto do cpufreq (scaling_max_freq) do ultimo nucleo de cada modulo;
+#   - o clock real (v2/tests/ciclos.py) no ultimo nucleo do modulo 0 e do modulo 1, o tempo todo.
+# Condicoes (kernel de espera, 8 s cada): tudo parado; GPU 1; GPU 2; GPU 3; GPU 0; GPU 0 em pulsos de 100 ms a cada 1 s
+# (10 s); as quatro GPUs; parado de novo.
+#   sbatch -p ict-gh200 v2/tests/gh200_powerd_tempo.srm
+# Saida: v2/results/gh200_host/powerd_tempo_<particao>_<no>_<job>/ (eventos.txt, cargas.jsonl, sonda_n*.json, resumo.json)
+#SBATCH -A avalgpu
+#SBATCH -J gh200_ptempo
+#SBATCH -N 1
+#SBATCH --exclusive
+#SBATCH -t 00:15:00
+#SBATCH -o logs/gh200_ptempo_%j.out
+cd "${SLURM_SUBMIT_DIR}" || exit 1
+OUT="v2/results/gh200_host/powerd_tempo_${SLURM_JOB_PARTITION}_$(hostname)_${SLURM_JOB_ID}"
+mkdir -p "${OUT}"
+trap 'touch "${OUT}/pare"; kill $(jobs -p) 2>/dev/null' EXIT
+P="$(pgrep -x nvidia-powerd | head -1)"
+IFS=, read -r -a G <<< "${CUDA_VISIBLE_DEVICES}"
+MODS=(); for g in "${G[@]}"; do
+  b="$(nvidia-smi -i "${g}" --query-gpu=pci.bus_id --format=csv,noheader | tr 'A-F' 'a-f')"; no="$(cat "/sys/bus/pci/devices/${b: -12}/numa_node")"
+  l="$(cat /sys/devices/system/node/node${no}/cpulist)"; MODS+=("${l##*-}")
+done
+{
+  echo "== $(hostname) $(date '+%F %T')  nvidia-powerd pid ${P}  ($(systemctl show nvidia-powerd.service -p ActiveState,SubState | tr '\n' ' '))"
+  echo "   GPUs ${G[*]}; ultimo nucleo do modulo de cada GPU: ${MODS[*]}"
+  for t in /proc/${P}/task/*; do echo "   thread $(basename "$t") $(cat "$t/comm")"; done
+} | tee "${OUT}/cabecalho.txt"
+python3 - "${OUT}" "${P}" "${MODS[@]}" <<'EOF' &
+import glob, os, sys, time
+d, pid, mods = sys.argv[1], sys.argv[2], sys.argv[3:]
+tids = sorted(os.path.basename(t) for t in glob.glob(f"/proc/{pid}/task/*")) if pid else []
+fs = {t: os.open(f"/proc/{pid}/task/{t}/schedstat", os.O_RDONLY) for t in tids}
+caps = {n: os.open(f"/sys/devices/system/cpu/cpu{n}/cpufreq/scaling_max_freq", os.O_RDONLY) for n in mods}
+ult = {}
+with open(f"{d}/eventos.txt", "w", buffering=1) as f:
+    while not os.path.exists(f"{d}/pare"):
+        t = time.time()
+        for tid, fd in fs.items():
+            run, _, sl = map(int, os.pread(fd, 64, 0).split())
+            if tid in ult and sl != ult[tid][1]:
+                f.write(f"{t:.4f} powerd {tid} {run - ult[tid][0]} {sl - ult[tid][1]}\n")
+            ult[tid] = (run, sl)
+        for n, fd in caps.items():
+            v = int(os.pread(fd, 32, 0))
+            if ult.get(n) != v:
+                f.write(f"{t:.4f} teto{n} {v}\n")
+                ult[n] = v
+        time.sleep(0.002)
+EOF
+PA=$!
+for n in "${MODS[0]}" "${MODS[1]}"; do
+  HCPA_NUCLEO="${n}" HCPA_SEG=240 HCPA_NOME="sonda_n${n}" HCPA_SAIDA="${OUT}" python3 v2/tests/ciclos.py > /dev/null &
+done
+sleep 10
+carga() {   # nome gpu modo duty periodo_ms seg
+  v2/tools/incontainer.sh pt bash -c "cd /v2 && env CUDA_VISIBLE_DEVICES=$2 HCPA_MODO=$3 HCPA_DUTY=$4 HCPA_PERIODO_MS=$5 \
+      HCPA_SEG=$6 HCPA_INICIO=0 python3 /v2/tests/carga_modos.py" 2>&1 | grep "\[carga\] {" | sed "s/\[carga\] {/{\"nome\": \"$1\", \"gpu\": \"$2\", /" >> "${OUT}/cargas.jsonl"
+}
+for g in "${G[1]}" "${G[2]}" "${G[3]}" "${G[0]}"; do carga "gpu${g}" "${g}" espera 1 100 8; sleep 4; done
+carga pulso_gpu${G[0]} "${G[0]}" pulso 0.1 1000 10; sleep 4
+for g in "${G[@]}"; do carga todas "${g}" espera 1 100 8 & done; wait $(jobs -p | grep -v "^${PA}$") 2>/dev/null
+sleep 8
+touch "${OUT}/pare"; sleep 1; kill "${PA}" 2>/dev/null
+cat "${OUT}/cargas.jsonl"
+python3 - "${OUT}" "${MODS[0]}" "${MODS[1]}" <<'EOF'
+import bisect, json, random, sys
+d, m0, m1 = sys.argv[1], sys.argv[2], sys.argv[3]
+ev = [l.split() for l in open(f"{d}/eventos.txt") if len(l.split()) >= 3]
+runs = [(float(e[0]), int(e[3])) for e in ev if e[1] == "powerd"]
+rt = [t for t, _ in runs]
+mud = {}
+for e in ev:
+    if e[1].startswith("teto"):
+        mud.setdefault(e[1][4:], []).append((float(e[0]), int(e[2])))
+son = {}
+for n in (m0, m1):
+    try:
+        r = json.load(open(f"{d}/sonda_n{n}.json"))
+        son[n] = [(r["t0_epoch"] + t / 1000, g) for t, g, _ in r["serie"]]
+    except (OSError, KeyError):
+        son[n] = []
+cargas = [json.loads(l) for l in open(f"{d}/cargas.jsonl")]
+seg = {}
+for c in cargas:
+    a, b = seg.get(c["nome"], (9e18, 0))
+    seg[c["nome"]] = (min(a, c["inicio"]), max(b, c["fim"]))
+ini = min(a for a, _ in seg.values())
+seg = {"parado": (ini - 9, ini - 1), **seg}
+res = {}
+for nome, (a, b) in seg.items():
+    r = [ns for t, ns in runs if a <= t < b]
+    lin = dict(seg_s=round(b - a, 1), powerd_execucoes=len(r), powerd_cpu_ms=round(sum(r) / 1e6, 2))
+    for n in (m0, m1):
+        ch = [m for m in mud.get(n, [])[1:] if a <= m[0] < b]
+        vig = [v for t, v in mud.get(n, []) if t < a][-1:] or [None]
+        g = [x for t, x in son[n] if a + 0.5 <= t < b]
+        lin[f"n{n}"] = dict(teto_mudancas=len(ch), teto_min=min([m[1] for m in ch] + vig) if (ch or vig[0]) else None,
+                            clock_medio=round(sum(g) / len(g), 2) if g else None,
+                            abaixo_2_6=round(sum(x < 2.6 for x in g) / len(g), 3) if g else None)
+    res[nome] = lin
+    print(f"{nome:14s} {lin['seg_s']:5.1f} s | powerd {lin['powerd_execucoes']:4d} exec, {lin['powerd_cpu_ms']:6.1f} ms | "
+          + " | ".join(f"n{n}: teto {lin[f'n{n}']['teto_mudancas']:2d} mud (min {lin[f'n{n}']['teto_min']}), clock {lin[f'n{n}']['clock_medio']} GHz, <2,6 {lin[f'n{n}']['abaixo_2_6']}" for n in (m0, m1)))
+def antes(t):
+    i = bisect.bisect_right(rt, t) - 1
+    return t - rt[i] if i >= 0 else 9e9
+todas = [m for n in mud for m in mud[n][1:]]
+atr = sorted(antes(t) * 1000 for t, _ in todas)
+random.seed(1)
+t0, t1 = min(rt), max(rt)
+alea = [antes(random.uniform(t0, t1)) * 1000 for _ in range(5000)]
+res["alinhamento"] = dict(mudancas=len(atr), ate_2ms=sum(a <= 2.5 for a in atr), max_ms=round(max(atr), 2) if atr else None,
+                          acaso_ate_2ms=round(sum(a <= 2.5 for a in alea) / len(alea), 4))
+print("alinhamento:", res["alinhamento"])
+json.dump(res, open(f"{d}/resumo.json", "w"), indent=1)
+EOF
+echo "== fim $(date +%T)"

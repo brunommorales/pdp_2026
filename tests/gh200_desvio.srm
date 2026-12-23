@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Prova por intervencao: o nvidia-powerd so vigia a GPU 0 e so limita a CPU do modulo 0. Se ele e a causa, o mesmo
+# treino com 2 GPUs fora da GPU 0 (1+2, 2+3) nao perde clock e fica mais rapido que em 0+1; com 1 GPU, a GPU 1 nao perde
+# clock e a GPU 0 perde. Treino real (CvT-13 opt., motor sem mudanca), duas rodadas de cada par, sondas de ciclos no
+# ultimo nucleo de cada modulo usado. Tambem: topologia NVLink e as interfaces D-Bus do daemon (so leitura).
+#   sbatch -p ict-gh200 v2/tests/gh200_desvio.srm
+# Saida: v2/results/gh200_host/desvio_<particao>_<no>_<job>/
+#SBATCH -A avalgpu
+#SBATCH -J gh200_desvio
+#SBATCH -N 1
+#SBATCH --exclusive
+#SBATCH --mem=0
+#SBATCH -t 00:55:00
+#SBATCH -o logs/gh200_desvio_%j.out
+cd "${SLURM_SUBMIT_DIR}" || exit 1
+set -u
+OUT="v2/results/gh200_host/desvio_${SLURM_JOB_PARTITION}_$(hostname)_${SLURM_JOB_ID}"
+mkdir -p "${OUT}"
+ARCH="$(uname -m)"
+LOCAL="/tmp/gh200_desvio_${SLURM_JOB_ID}"
+mkdir -p "${LOCAL}/cc"
+rsync -a "v2/.cache/${ARCH}/" "${LOCAL}/cc/" 2>/dev/null || true
+export HCPA_V2_CACHE="${LOCAL}/cc"
+trap 'kill $(jobs -p) 2>/dev/null; rm -rf "${LOCAL}"' EXIT
+{
+  echo "== $(hostname) job ${SLURM_JOB_ID} $(date '+%F %T')"
+  nvidia-smi topo -m
+  echo "== D-Bus do nvidia-powerd (so leitura)"
+  busctl --system tree nvidia.powerd.server 2>&1 | head -20
+  for p in $(busctl --system tree nvidia.powerd.server --list 2>/dev/null); do echo "-- ${p}"; busctl --system introspect nvidia.powerd.server "${p}" 2>&1 | head -40; done
+} > "${OUT}/cabecalho.txt" 2>&1
+cat "${OUT}/cabecalho.txt" | head -12
+expande() { python3 -c "import sys; s=set()
+for p in sys.argv[1].split(','):
+    a,_,b=p.partition('-'); s.update(range(int(a), int(b or a)+1))
+print(' '.join(map(str, sorted(s))))" "$1"; }
+no_da_gpu() { local b; b="$(nvidia-smi -i "$1" --query-gpu=pci.bus_id --format=csv,noheader | tr 'A-F' 'a-f')"; cat "/sys/bus/pci/devices/${b: -12}/numa_node"; }
+args_de() { ( source v2/approaches/_common.env; source "v2/approaches/$1.env"; printf '%q ' "${ENGINE_ARGS[@]}" ) }
+treino() {   # nome gpus(ex. 1,2)
+  local nome="$1" gpus="$2" nucs="" sondas=() g no l t=0 p ps=()
+  for g in ${gpus//,/ }; do
+    no="$(no_da_gpu "${g}")"; l=($(expande "$(cat /sys/devices/system/node/node${no}/cpulist)"))
+    nucs+="${nucs:+,}${l[0]}-${l[11]}"; sondas+=("${l[-1]}")
+  done
+  local n; n=$(echo "${gpus}" | tr ',' '\n' | wc -l)
+  echo "=== ${nome}: GPUs ${gpus}, nucleos ${nucs}, sondas ${sondas[*]}  $(date +%T)"
+  ( timeout 600 taskset -c "${nucs}" v2/tools/incontainer.sh pt bash -c "cd /v2 && env CUDA_VISIBLE_DEVICES=${gpus} \
+      HCPA_CORRIGE=0 OMP_NUM_THREADS=8 TORCHINDUCTOR_FX_GRAPH_CACHE=1 TORCHINDUCTOR_AUTOGRAD_CACHE=1 \
+      python3 -m torch.distributed.run --standalone --nproc_per_node ${n} /v2/tests/corrige.py \
+      --approach hybrid_opt --data_dir /data/all-tfrec-v2 --dataset all-tfrec-v2 \
+      --results_dir /cc/tmp/res_${nome} --cache_dir /cc/tmp/dados --run_id 0 --seed 1041121279 \
+      --epochs 10 --lr_scale sqrt --max_steps 40 $(args_de hybrid_opt)" > "${OUT}/${nome}.log" 2>&1 ) & p=$!
+  until grep -q "\[E003/" "${OUT}/${nome}.log" 2>/dev/null || (( t > 4000 )) || ! kill -0 "${p}" 2>/dev/null; do sleep 0.1; t=$((t + 1)); done
+  for s in "${sondas[@]}"; do
+    HCPA_NUCLEO="${s}" HCPA_SEG=10 HCPA_NOME="${nome}_n${s}" HCPA_SAIDA="${OUT}" python3 v2/tests/ciclos.py > /dev/null & ps+=($!)
+  done
+  wait "${ps[@]}"; wait "${p}"
+  python3 - "${OUT}" "${nome}" "${sondas[@]}" <<'EOF'
+import json, re, statistics as st, sys
+d, nome, sondas = sys.argv[1], sys.argv[2], sys.argv[3:]
+thr = [float(m.group(2)) for m in re.finditer(r"\[E(\d+)/\d+\].*?thr=(\d+) img/s", open(f"{d}/{nome}.log").read()) if int(m.group(1)) >= 2]
+clk = {s: json.load(open(f"{d}/{nome}_n{s}.json")) for s in sondas}
+print(f"   vazao E002+: {st.mean(thr):.0f} img/s (n={len(thr)}); " + "; ".join(
+    f"nucleo {s}: media {st.mean(g for _, g, _ in r['serie']):.2f} GHz, <2,6 {r['frac_abaixo_2_6']}" for s, r in clk.items()))
+json.dump(dict(nome=nome, vazao=thr, clock={s: dict(media=st.mean(g for _, g, _ in r["serie"]), abaixo=r["frac_abaixo_2_6"]) for s, r in clk.items()}),
+          open(f"{d}/{nome}_resumo.json", "w"))
+EOF
+  grep -E "Traceback|Error" "${OUT}/${nome}.log" | head -3
+}
+treino par01_a 0,1
+treino par12_a 1,2
+treino par23_a 2,3
+treino par01_b 0,1
+treino par12_b 1,2
+treino gpu0 0
+treino gpu1 1
+echo "== fim $(date +%T)"

@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# VARIANTE de gh200_host.srm. Diagnostico do lado do host do PyTorch compilado + DDP: GH200 x H100 (mesmo script nas duas filas).
+#   sbatch -p ict-gh200 v2/tests/gh200_host.srm        sbatch -p ict-h100 v2/tests/gh200_host.srm
+# VALIDACAO da correcao no MOTOR REAL da bateria (v2/engine/train_pt.py, dados reais do HCPA, 4 epocas inteiras),
+# via v2/tests/corrige.py (sem mudar o motor): optimize_ddp=False + broadcast_buffers=False.
+# CvT-13 opt. (hybrid_opt) e InceptionV3 opt. (pytorch_opt); 1 GPU (referencia) e 2 e 4 GPUs, controle x correcao.
+# Mede a vazao das epocas 2-4 (log do motor) e a utilizacao de cada GPU; resultados do motor ficam em res_<braco>/.
+#SBATCH -A avalgpu
+#SBATCH -J valida_fix
+#SBATCH -N 1
+#SBATCH --gpus-per-node=4
+#SBATCH --cpus-per-gpu=12
+#SBATCH -t 01:30:00
+#SBATCH -o logs/valida_fix_%j.out
+cd "${SLURM_SUBMIT_DIR}" || exit 1
+T0=$(date +%s)
+ARCH="$(uname -m)"
+OUT="v2/results/gh200_host/valida_${SLURM_JOB_PARTITION}_$(hostname)_${SLURM_JOB_ID}"
+mkdir -p "${OUT}"
+LOCAL="/tmp/gh200_host_${SLURM_JOB_ID}"
+mkdir -p "${LOCAL}/cc"
+rsync -a "v2/.cache/${ARCH}/" "${LOCAL}/cc/" 2>/dev/null || true
+export HCPA_V2_CACHE="${LOCAL}/cc"
+trap 'kill $(jobs -p) 2>/dev/null; rm -rf "${LOCAL}"' EXIT
+args_de() { ( source v2/approaches/_common.env; source "v2/approaches/$1.env"; printf '%q ' "${ENGINE_ARGS[@]}" ) }
+
+IFS=, read -r -a G <<< "${CUDA_VISIBLE_DEVICES}"
+{
+  echo "== $(hostname) ${SLURM_JOB_PARTITION} job ${SLURM_JOB_ID}  CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}  inicio $(date '+%F %T')"
+  echo "== nucleos do job: $(grep Cpus_allowed_list /proc/self/status | awk '{print $2}')"
+  for g in "${G[@]}"; do
+    bus="$(nvidia-smi -i "${g}" --query-gpu=pci.bus_id --format=csv,noheader 2>/dev/null | tr 'A-F' 'a-f')"
+    echo "   gpu ${g} ${bus} numa $(cat "/sys/bus/pci/devices/${bus: -12}/numa_node" 2>/dev/null)"
+  done
+  for d in /sys/devices/system/node/node*; do
+    [[ -s "${d}/cpulist" ]] && echo "   $(basename "${d}"): nucleos $(cat "${d}/cpulist")  mem $(grep MemTotal "${d}/meminfo" | awk '{print $4, $5}')  livre $(grep MemFree "${d}/meminfo" | awk '{print $4, $5}')"
+  done
+  echo "== numa_balancing=$(cat /proc/sys/kernel/numa_balancing 2>/dev/null) THP=$(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null) pagina=$(getconf PAGESIZE)"
+  for c in $(grep Cpus_allowed_list /proc/self/status | awk '{print $2}' | tr ',' ' ' | sed 's/-[0-9]*//g'); do
+    echo "   cpu${c}: governor $(cat /sys/devices/system/cpu/cpu${c}/cpufreq/scaling_governor 2>/dev/null) freq $(cat /sys/devices/system/cpu/cpu${c}/cpufreq/scaling_cur_freq 2>/dev/null) max $(cat /sys/devices/system/cpu/cpu${c}/cpufreq/cpuinfo_max_freq 2>/dev/null)"
+  done
+  lscpu | grep -E "Model name|Socket|Core|Thread|NUMA node|L3|MHz" | head -14
+  nvidia-smi topo -m | head -8
+  echo "== processos mais ativos no no:"; ps -eo pid,user,psr,pcpu,comm --sort=-pcpu | head -12
+  echo "== carga: $(cat /proc/loadavg)"
+} | tee "${OUT}/cabecalho.txt"
+
+
+roda() {   # nome  cvd  abordagem  corrige(0|1)
+  local nome=$1 cvd=$2 ap=$3 cor=$4
+  local ng; ng=$(awk -F, '{print NF}' <<< "${cvd}")
+  if (( $(date +%s) - T0 > 5000 )); then echo "=== ${nome}: PULADO (sem tempo)"; return; fi
+  echo "=== ${nome}: ${ng} GPU(s) [${cvd}] ${ap} corrige=${cor}  $(date +%T)"
+  nvidia-smi --query-gpu=timestamp,index,utilization.gpu,power.draw --format=csv,noheader,nounits -lms 500 \
+    > "${OUT}/gpu_${nome}.csv" 2>/dev/null &
+  local p_gpu=$!
+  timeout 600 v2/tools/incontainer.sh pt bash -c "cd /v2 && env CUDA_VISIBLE_DEVICES=${cvd} HCPA_CORRIGE=${cor} \
+      OMP_NUM_THREADS=8 TORCHINDUCTOR_FX_GRAPH_CACHE=1 TORCHINDUCTOR_AUTOGRAD_CACHE=1 \
+      python3 -m torch.distributed.run --standalone --nproc_per_node ${ng} /v2/tests/corrige.py \
+      --approach ${ap} --data_dir /data/all-tfrec-v2 --dataset all-tfrec-v2 \
+      --results_dir /v2/${OUT#v2/}/res_${nome} --cache_dir /cc/tmp/dados --run_id 0 --seed 1041121279 \
+      --epochs 4 --lr_scale sqrt $(args_de "${ap}")" > "${OUT}/${nome}.log" 2>&1
+  echo "rc=$?"
+  kill "${p_gpu}" 2>/dev/null; wait "${p_gpu}" 2>/dev/null
+  grep -E "\[corrige\]|\[E00[0-9]|Traceback|Error" "${OUT}/${nome}.log" | head -7
+}
+A="${G[0]}"; B="${G[0]},${G[1]}"; Q="${CUDA_VISIBLE_DEVICES}"
+for ap in hybrid_opt pytorch_opt; do
+  roda "${ap}_um"        "${A}" "${ap}" 0
+  roda "${ap}_dois_ctrl" "${B}" "${ap}" 0
+  roda "${ap}_dois_fix"  "${B}" "${ap}" 1
+  roda "${ap}_quatro_ctrl" "${Q}" "${ap}" 0
+  roda "${ap}_quatro_fix"  "${Q}" "${ap}" 1
+done
+roda hybrid_opt_dois_fix_b  "${B}" hybrid_opt 1
+roda hybrid_opt_dois_ctrl_b "${B}" hybrid_opt 0
+echo "== fim $(date +%T)"

@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Rede entre nos (InfiniBand NDR) nos tamanhos dos gradientes, para interpretar a B3.
+#   sbatch -p ict-gh200 v2/tests/diag_rede.srm       sbatch -p ict-h100 v2/tests/diag_rede.srm
+# Usa a cota inteira (8 GPUs) por alguns minutos: roda DEPOIS da bateria
+# (v2/tests/agenda_diag_rede.sh submete sozinho quando a bateria termina).
+# Tres medidas com o mesmo all-reduce do diag_link.py (fp32; 25, 78, 87, 88 e 256 MB):
+#   1no_4gpu   4 GPUs num no (como a B2: so NVLink)
+#   2nos_1gpu  1 GPU em cada no (isola o enlace de rede de uma GPU)
+#   2nos_4gpu  8 GPUs em 2 nos (como a B3)
+# So alguns testes: TESTES="2nos_1gpu 2nos_4gpu" sbatch ... (padrao: os tres). Cada teste tem
+# no maximo 6 min (timeout), para um travamento nao consumir o tempo dos outros.
+# Mesmo lancamento multi-no da bateria (torchrun + rendezvous c10d), mesmo container,
+# padroes de NCCL (so o log ligado, para registrar o transporte: NET/IB, GPUDirect RDMA).
+#SBATCH -A avalgpu
+#SBATCH -J diag_rede
+#SBATCH -N 2
+#SBATCH --ntasks-per-node=1
+#SBATCH --gpus-per-node=4
+#SBATCH --cpus-per-gpu=8
+#SBATCH -t 00:20:00
+#SBATCH -o logs/diag_rede_%j.out
+cd "${SLURM_SUBMIT_DIR}" || exit 1
+export HCPA_V2_CACHE="/tmp/diag_rede_${SLURM_JOB_ID}"     # nada no cache compartilhado
+readarray -t HOSTS < <(scontrol show hostnames "${SLURM_NODELIST}")
+ipv4() { getent ahostsv4 "$1" 2>/dev/null | awk '{print $1; exit}'; }
+MASTER="$(ipv4 "${HOSTS[0]}")"
+COMPLETO="logs/diag_rede_completo_${SLURM_JOB_ID}"
+echo "== nos ${HOSTS[*]} (mestre ${MASTER})  particao ${SLURM_JOB_PARTITION}  inicio $(date +%T)"
+echo "== topologia GPU x placas de rede (no ${HOSTS[0]})"
+srun -N1 -n1 -w "${HOSTS[0]}" nvidia-smi topo -m | head -12
+
+teste() {   # nome  n_nos  gpus_por_no
+  local nome=$1 nn=$2 np=$3 porta=$(( 29500 + (SLURM_JOB_ID % 300) * 3 + $4 ))
+  local nos; nos="$(IFS=,; echo "${HOSTS[*]:0:${nn}}")"
+  [[ " ${TESTES:-1no_4gpu 2nos_1gpu 2nos_4gpu} " == *" ${nome} "* ]] || return 0
+  echo "=== ${nome}: ${nn} no(s) x ${np} GPU(s)  $(date +%T)"
+  timeout 360 srun -N"${nn}" --ntasks-per-node=1 -w "${nos}" bash -c "
+    v2/tools/incontainer.sh pt env NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET,GRAPH \
+      python3 -m torch.distributed.run --nnodes=${nn} --nproc_per_node=${np} --node_rank=\${SLURM_NODEID} \
+        --rdzv_backend=c10d --rdzv_id=${SLURM_JOB_ID}${4} --rdzv_endpoint=${MASTER}:${porta} \
+        /v2/tests/diag_link.py" > "${COMPLETO}_${nome}.log" 2>&1
+  echo "rc=$?"
+  grep "\[diag\]" "${COMPLETO}_${nome}.log"
+  echo "transportes do NCCL:"
+  grep -o -E "via (NET/[A-Za-z0-9_]+(/[0-9]+)?(/GDRDMA)?|P2P/[A-Za-z]+|SHM[A-Za-z/]*)|GPU Direct RDMA [A-Za-z]+[^,]*|Using network [A-Za-z0-9_]+" \
+    "${COMPLETO}_${nome}.log" | sort | uniq -c | head -12
+}
+teste 1no_4gpu  1 4 0
+teste 2nos_1gpu 2 1 1
+teste 2nos_4gpu 2 4 2
+srun -N2 --ntasks-per-node=1 rm -rf "${HCPA_V2_CACHE}" 2>/dev/null
+echo "== fim $(date +%T)"

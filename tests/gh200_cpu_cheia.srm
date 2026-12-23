@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Referencia para o achado do clock: CPU TRABALHANDO e GPU PARADA, nos mesmos nucleos medidos em gh200_depois.srm.
+#   sbatch -p ict-gh200 v2/tests/gh200_cpu_cheia.srm
+# Um laco de Python puro preso a cada nucleo do modulo da GPU 0 (todos os nucleos do job nesse modulo), sem nenhum
+# processo na GPU; o amostrador (v2/tests/freq_cpu.py) fica preso a um nucleo do outro modulo e le a frequencia dos
+# nucleos do modulo da GPU 0 a cada 10 ms por 8 s. Antes, a mesma leitura com tudo parado.
+# Saida: v2/results/gh200_host/cpucheia_<particao>_<no>_<job>/
+#SBATCH -A avalgpu
+#SBATCH -J gh200_cpu_cheia
+#SBATCH -N 1
+#SBATCH --gpus-per-node=2
+#SBATCH --cpus-per-gpu=12
+#SBATCH -t 00:10:00
+#SBATCH -o logs/gh200_cpu_cheia_%j.out
+cd "${SLURM_SUBMIT_DIR}" || exit 1
+OUT="v2/results/gh200_host/cpucheia_${SLURM_JOB_PARTITION}_$(hostname)_${SLURM_JOB_ID}"
+mkdir -p "${OUT}"
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+expande() { python3 -c "import sys; s=set()
+for p in sys.argv[1].split(','):
+    a,_,b=p.partition('-'); s.update(range(int(a), int(b or a)+1))
+print(' '.join(map(str, sorted(s))))" "$1"; }
+IFS=, read -r -a G <<< "${CUDA_VISIBLE_DEVICES}"
+PERM=($(expande "$(grep Cpus_allowed_list /proc/self/status | awk '{print $2}')"))
+bus="$(nvidia-smi -i "${G[0]}" --query-gpu=pci.bus_id --format=csv,noheader | tr 'A-F' 'a-f')"
+no="$(cat "/sys/bus/pci/devices/${bus: -12}/numa_node")"
+MOD=($(expande "$(cat /sys/devices/system/node/node${no}/cpulist)"))
+SEL=(); for c in "${MOD[@]}"; do [[ " ${PERM[*]} " == *" ${c} "* ]] && SEL+=("${c}"); done
+PRESO="${PERM[-1]}"
+ALVO="$(IFS=,; echo "${SEL[*]}")"
+{
+  echo "== $(hostname) ${SLURM_JOB_PARTITION} job ${SLURM_JOB_ID}  GPUs ${CUDA_VISIBLE_DEVICES}  inicio $(date '+%F %T')"
+  echo "   modulo da GPU ${G[0]} (no ${no}): nucleos medidos e carregados ${ALVO}; amostrador em ${PRESO}"
+  nvidia-smi --query-gpu=index,utilization.gpu,power.draw --format=csv,noheader
+  echo "== carga: $(cat /proc/loadavg)"
+} | tee "${OUT}/cabecalho.txt"
+amostra() { HCPA_ALVO="${ALVO}" HCPA_PRESO="${PRESO}" HCPA_MS=10 HCPA_SEG=8 HCPA_SAIDA="${OUT}" HCPA_NOME="$1" python3 v2/tests/freq_cpu.py; }
+
+echo "=== tudo parado $(date +%T)"
+amostra parado
+echo "=== CPU cheia (${#SEL[@]} nucleos), GPU parada $(date +%T)"
+for c in "${SEL[@]}"; do taskset -c "${c}" timeout 14 python3 -c "
+x = 0
+while True:
+    x = (x * 1103515245 + 12345) % 2147483648" & done
+sleep 3
+amostra cpu_cheia_gpu_parada
+nvidia-smi --query-gpu=index,utilization.gpu,power.draw --format=csv,noheader
+wait
+echo "== fim $(date +%T)"

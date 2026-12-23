@@ -1,0 +1,46 @@
+# Este repositorio e clonado como <projeto>/v2 (veja o README).
+# data/, containers/, weights_cache/ e logs/ ficam FORA dele, na pasta do projeto.
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Datasets / TFRecords: nunca versionar
+data/
+*.tfrec
+*.tfrec.idx
+
+# Containers, pesos e checkpoints
+*.sif
+*.pt
+*.pth
+*.ckpt
+*.npz
+**/weights/
+**/pesos/
+
+# Saidas de execucao (regeneraveis)
+.cache/
+.jobtmp/
+results/
+bateria/
+logs/
+analise/cache/
+analise/saida*/
+xai/saida/
+xai/treino/
+xai/teste/
+cruzado/saida/
+cruzado/treino/
+baterias/estado.json*
+baterias/.trava_submeter/
+*.pid
+*.vivo
+
+# Documentos e listas de imagens dos datasets: nunca versionar
+*.docx
+*.doc
+*.pptx
+*.xlsx
+*.pdf
+cruzado/subconjunto_ddr9350.*

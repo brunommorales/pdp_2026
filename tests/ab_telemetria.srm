@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# A/B pareado: a thread de telemetria do rank 0 (amostra NVML a cada 0,2 s) causa o atraso do
+# rank 0 nas versoes compiladas da GH200? Mesmo no, mesmas execucoes curtas do perfil_ddp.srm
+# (hybrid_opt, HCPA, 2 GPUs, 3 epocas x 40 passos), alternando:
+#   ctrl = como na bateria (amostragem 0,2 s)     sem = HCPA_GPU_SAMPLE_MS=0 (amostragem desligada;
+#   a energia segue medida pelo contador de hardware)
+#   sbatch -p gh200_dev --exclude=<degradados> v2/tests/ab_telemetria.srm
+#SBATCH -A avalgpu
+#SBATCH -J ab_telem
+#SBATCH -N 1
+#SBATCH --gpus-per-node=2
+#SBATCH --cpus-per-gpu=12
+#SBATCH -t 00:20:00
+#SBATCH -o logs/ab_telemetria_%j.out
+cd "${SLURM_SUBMIT_DIR}" || exit 1
+ARCH="$(uname -m)"
+OUT="v2/results/perfil_ddp/ab_telemetria_${SLURM_JOB_PARTITION}_$(hostname)_${SLURM_JOB_ID}"
+mkdir -p "${OUT}"
+LOCAL="/tmp/ab_${SLURM_JOB_ID}"
+mkdir -p "${LOCAL}/cc"
+rsync -a "v2/.cache/${ARCH}/" "${LOCAL}/cc/" 2>/dev/null || true
+export HCPA_V2_CACHE="${LOCAL}/cc"
+trap 'rm -rf "${LOCAL}"' EXIT
+AP=hybrid_opt
+ARGS="$( (source v2/approaches/_common.env; source "v2/approaches/${AP}.env"; printf '%q ' "${ENGINE_ARGS[@]}") )"
+echo "== $(hostname) ${SLURM_JOB_PARTITION} GPUs ${CUDA_VISIBLE_DEVICES}  saida ${OUT}  inicio $(date +%T)"
+for i in 1 2; do
+  for braco in ctrl sem; do
+    amostra=""; [[ "${braco}" == sem ]] && amostra="HCPA_GPU_SAMPLE_MS=0"
+    nome="${braco}_${i}"
+    echo "=== ${nome} ${amostra:-(amostragem 0,2 s)} $(date +%T)"
+    timeout 240 v2/tools/incontainer.sh pt bash -c "cd /v2 && env ${amostra} python3 -m torch.distributed.run \
+        --standalone --nproc_per_node 2 /v2/engine/train_pt.py --approach ${AP} --data_dir /data/all-tfrec-v2 \
+        --dataset all-tfrec-v2 --results_dir /cc/tmp/res_${nome} --cache_dir /cc/tmp/dados --run_id 0 \
+        --seed 1041121279 --epochs 3 --lr_scale sqrt --max_steps 40 ${ARGS}" > "${OUT}/${nome}.log" 2>&1
+    echo "rc=$?"
+    grep -E "\[E00[12]" "${OUT}/${nome}.log"
+  done
+done
+echo "== fim $(date +%T)"

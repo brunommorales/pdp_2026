@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# O nvidia-powerd (Dynamic Boost da NVIDIA) e quem baixa o teto do cpufreq da Grace? No exclusivo.
+#   1. O binario e o servico: caminhos de sysfs que o daemon conhece (strings), unidade do systemd, configuracao.
+#   2. Teto do cpufreq (scaling_max_freq) de um nucleo de cada modulo a cada 10 ms, com o kernel de espera em cada
+#      GPU sozinha (0, 1, 2, 3) e nas quatro juntas: quais modulos o daemon limita.
+#   3. Tempo de CPU do nvidia-powerd em cada condicao (ele acorda junto com a GPU?).
+#   4. Clock real (v2/tests/ciclos.py) no ultimo nucleo do no NUMA de cada GPU, durante cada condicao.
+# Serve tambem para o H100 (sbatch -p ict-h100 --exclude=<no ruim> ...), onde o servico nao fica rodando.
+#   sbatch -p ict-gh200 v2/tests/gh200_powerd.srm
+# Saida: v2/results/gh200_host/powerd_<particao>_<no>_<job>/
+#SBATCH -A avalgpu
+#SBATCH -J gh200_powerd
+#SBATCH -N 1
+#SBATCH --exclusive
+#SBATCH --mem=0
+#SBATCH -t 00:20:00
+#SBATCH -o logs/gh200_powerd_%j.out
+cd "${SLURM_SUBMIT_DIR}" || exit 1
+set -u
+OUT="v2/results/gh200_host/powerd_${SLURM_JOB_PARTITION}_$(hostname)_${SLURM_JOB_ID}"
+mkdir -p "${OUT}"
+trap 'kill $(jobs -p) 2>/dev/null' EXIT
+B="$(command -v nvidia-powerd || echo /usr/bin/nvidia-powerd)"
+{
+  echo "== $(hostname) $(date '+%F %T')  binario ${B}"
+  ls -l "${B}"; rpm -qf "${B}" 2>&1; nvidia-smi --query-gpu=driver_version --format=csv,noheader | head -1
+  echo "== unidade"; systemctl cat nvidia-powerd.service 2>&1
+  systemctl show nvidia-powerd.service -p ActiveEnterTimestamp,ExecStart,MainPID 2>&1
+  echo "== strings do binario (sysfs, cpufreq, energia)"
+  strings -n 6 "${B}" 2>/dev/null | grep -iE "/sys/|cpufreq|scaling_|cppc|boost|power_limit|tgp|ctgp|grace|socket|numa|dbus|\.conf|/etc/" | sort -u | head -120
+  echo "== configuracao"; ls -l /etc/nvidia* /usr/share/nvidia* 2>/dev/null | head -30
+  ls /etc/dbus-1/system.d/ 2>/dev/null | grep -i nvidia; cat /etc/dbus-1/system.d/nvidia-dbus.conf 2>/dev/null | head -30
+  echo "== processo"; P="$(pgrep -x nvidia-powerd | head -1)"; echo "pid ${P}"; cat "/proc/${P}/status" 2>/dev/null | grep -E "Threads|Cpus_allowed_list|State"
+  ls "/proc/${P}/task" 2>/dev/null | wc -l
+  echo "== journal"; journalctl -u nvidia-powerd --no-pager -n 30 2>&1 | tail -30
+} > "${OUT}/powerd.txt" 2>&1
+
+IFS=, read -r -a G <<< "${CUDA_VISIBLE_DEVICES}"
+NUCS=(); for g in "${G[@]}"; do
+  b="$(nvidia-smi -i "${g}" --query-gpu=pci.bus_id --format=csv,noheader | tr 'A-F' 'a-f')"; no="$(cat "/sys/bus/pci/devices/${b: -12}/numa_node")"
+  l="$(cat /sys/devices/system/node/node${no}/cpulist)"
+  # ultimo nucleo do no NUMA da GPU que o job pode usar (em job nao exclusivo nem todos os nucleos sao do job)
+  n="$(python3 -c "import os,sys
+s=set()
+for p in sys.argv[1].split(','):
+    a,_,b=p.partition('-'); s.update(range(int(a), int(b or a)+1))
+ok=sorted(s & os.sched_getaffinity(0)); print(ok[-1] if ok else max(s))" "${l}")"
+  NUCS+=("${n}"); echo "GPU ${g}: no ${no}, nucleos ${l}, sonda ${n}" | tee -a "${OUT}/powerd.txt"
+done
+P="$(pgrep -x nvidia-powerd | head -1)"
+tempo_powerd() { [ -n "${P}" ] && awk '{print $14 + $15}' "/proc/${P}/stat" 2>/dev/null || echo 0; }   # utime + stime (ticks)
+echo "nvidia-powerd: pid '${P}' ($(systemctl show nvidia-powerd.service -p ActiveState,SubState,ExecMainStatus | tr '\n' ' '))" | tee -a "${OUT}/powerd.txt"
+# amostrador: teto do cpufreq dos 4 modulos a cada 10 ms (so as mudancas)
+python3 - "${OUT}/tetos.txt" "${NUCS[@]}" <<'EOF' &
+import os, sys, time
+saida, nucs = sys.argv[1], sys.argv[2:]
+fds = [os.open(f"/sys/devices/system/cpu/cpu{n}/cpufreq/scaling_max_freq", os.O_RDONLY) for n in nucs]
+ult = None
+with open(saida, "w", buffering=1) as f:
+    f.write("t " + " ".join(f"cpu{n}" for n in nucs) + "\n")
+    while not os.path.exists(saida + ".pare"):
+        v = tuple(int(os.pread(fd, 32, 0)) // 1000 for fd in fds)
+        if v != ult:
+            f.write(f"{time.time():.3f} " + " ".join(map(str, v)) + "\n")
+            ult = v
+        time.sleep(0.01)
+EOF
+PA=$!
+sleep 3
+cond() {   # nome gpus...
+  local nome="$1"; shift
+  local t0 ini pids=() g
+  ini="$(python3 -c 'import time; print(f"{time.time() + 20:.3f}")')"
+  t0="$(tempo_powerd)"
+  for g in "$@"; do
+    v2/tools/incontainer.sh pt bash -c "cd /v2 && env CUDA_VISIBLE_DEVICES=${g} HCPA_MODO=espera HCPA_SEG=8 HCPA_INICIO=${ini} \
+        python3 /v2/tests/carga_modos.py" > "${OUT}/${nome}_g${g}.log" 2>&1 & pids+=($!)
+  done
+  python3 -c "import time; time.sleep(max(0.0, ${ini} + 1 - time.time()))"
+  local ps=() n
+  for n in "${NUCS[@]}"; do HCPA_NUCLEO="${n}" HCPA_SEG=6 HCPA_NOME="${nome}_n${n}" HCPA_SAIDA="${OUT}" python3 v2/tests/ciclos.py > /dev/null & ps+=($!); done
+  wait "${ps[@]}" "${pids[@]}"
+  echo "   clock real: $(python3 -c "import json,sys
+print('; '.join(f\"n{n}: {json.load(open(f'${OUT}/${nome}_n{n}.json'))['ghz_mediana']} GHz med, <2,6 {json.load(open(f'${OUT}/${nome}_n{n}.json'))['frac_abaixo_2_6']}\" for n in sys.argv[1:]))" "${NUCS[@]}")"
+  echo "{\"nome\": \"${nome}\", \"gpus\": \"$*\", \"inicio\": ${ini}, \"seg\": 8, \"powerd_ticks\": $(( $(tempo_powerd) - t0 ))}" | tee -a "${OUT}/condicoes.jsonl"
+  sleep 4
+}
+t0="$(tempo_powerd)"; sleep 20; echo "{\"nome\": \"ocioso\", \"seg\": 20, \"powerd_ticks\": $(( $(tempo_powerd) - t0 ))}" | tee -a "${OUT}/condicoes.jsonl"
+for g in "${G[@]}"; do cond "gpu${g}" "${g}"; done
+cond todas "${G[@]}"
+touch "${OUT}/tetos.txt.pare"; wait "${PA}"
+python3 - "${OUT}" <<'EOF'
+import json, sys
+d = sys.argv[1]
+lin = [l.split() for l in open(f"{d}/tetos.txt")]
+cab, dados = lin[0][1:], [(float(l[0]), list(map(int, l[1:]))) for l in lin[1:]]
+for c in map(json.loads, open(f"{d}/condicoes.jsonl")):
+    if "inicio" not in c:
+        print(c); continue
+    ini, fim = c["inicio"], c["inicio"] + c["seg"]
+    mud = {n: sorted({v[i] for t, v in dados if ini <= t <= fim + 0.5}) for i, n in enumerate(cab)}
+    # estado vigente no inicio da janela tambem conta
+    antes = [v for t, v in dados if t < ini]
+    for i, n in enumerate(cab):
+        if antes:
+            mud[n] = sorted(set(mud[n]) | {antes[-1][i]})
+    print(c["nome"], "GPUs", c["gpus"], "powerd ticks", c["powerd_ticks"], {n: (min(v), len(v)) for n, v in mud.items()})
+EOF
+echo "== fim $(date +%T)"

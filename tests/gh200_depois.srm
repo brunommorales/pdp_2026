@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# DEPOIS DA CORRECAO: perfil Nsight e frequencia da CPU no treino real do CvT-13 opt. com 2 GPUs no GH200,
+# controle (motor sem mudanca) x correcao (optimize_ddp=False + broadcast_buffers=False, via v2/tests/corrige.py).
+#   sbatch -p ict-gh200 v2/tests/gh200_depois.srm
+# 1) nsys_<braco>: 3 epocas x 40 passos sob o Nsight (mesmo formato do perfil_ddp.srm), exportado para SQLite;
+# 2) freq_<braco>: 8 epocas x 40 passos sem perfilador; a partir da 2a epoca, amostra a frequencia
+#    (scaling_cur_freq) dos nucleos do modulo de cada GPU a cada 10 ms por 8 s (v2/tests/freq_cpu.py).
+# Saida: v2/results/gh200_host/depois_<particao>_<no>_<job>/
+#SBATCH -A avalgpu
+#SBATCH -J gh200_depois
+#SBATCH -N 1
+#SBATCH --gpus-per-node=2
+#SBATCH --cpus-per-gpu=12
+#SBATCH -t 00:50:00
+#SBATCH -o logs/gh200_depois_%j.out
+cd "${SLURM_SUBMIT_DIR}" || exit 1
+ARCH="$(uname -m)"
+OUT="v2/results/gh200_host/depois_${SLURM_JOB_PARTITION}_$(hostname)_${SLURM_JOB_ID}"
+mkdir -p "${OUT}"
+LOCAL="/tmp/gh200_depois_${SLURM_JOB_ID}"
+mkdir -p "${LOCAL}/cc"
+rsync -a "v2/.cache/${ARCH}/" "${LOCAL}/cc/" 2>/dev/null || true
+export HCPA_V2_CACHE="${LOCAL}/cc"
+trap 'kill $(jobs -p) 2>/dev/null; rm -rf "${LOCAL}"' EXIT
+args_de() { ( source v2/approaches/_common.env; source "v2/approaches/$1.env"; printf '%q ' "${ENGINE_ARGS[@]}" ) }
+
+IFS=, read -r -a G <<< "${CUDA_VISIBLE_DEVICES}"
+PERM="$(grep Cpus_allowed_list /proc/self/status | awk '{print $2}')"
+expande() { python3 -c "import sys; s=set()
+for p in sys.argv[1].split(','):
+    a,_,b=p.partition('-'); s.update(range(int(a), int(b or a)+1))
+print(' '.join(map(str, sorted(s))))" "$1"; }
+PERMITIDOS=($(expande "${PERM}"))
+PRESO="${PERMITIDOS[-1]}"                       # o amostrador fica num nucleo fora dos medidos
+declare -A NUC
+for g in "${G[@]}"; do
+  bus="$(nvidia-smi -i "${g}" --query-gpu=pci.bus_id --format=csv,noheader | tr 'A-F' 'a-f')"
+  no="$(cat "/sys/bus/pci/devices/${bus: -12}/numa_node")"
+  lista=($(expande "$(cat /sys/devices/system/node/node${no}/cpulist)"))
+  sel=()
+  for c in "${lista[@]}"; do [[ " ${PERMITIDOS[*]} " == *" ${c} "* && "${c}" != "${PRESO}" ]] && sel+=("${c}"); done
+  NUC[${g}]="$(IFS=,; echo "${sel[*]}")"
+done
+{
+  echo "== $(hostname) ${SLURM_JOB_PARTITION} job ${SLURM_JOB_ID}  GPUs ${CUDA_VISIBLE_DEVICES}  nucleos ${PERM}  inicio $(date '+%F %T')"
+  for g in "${G[@]}"; do echo "   gpu ${g}: nucleos medidos ${NUC[${g}]}"; done
+  echo "   amostrador preso ao nucleo ${PRESO}"
+  echo "== carga: $(cat /proc/loadavg)"
+} | tee "${OUT}/cabecalho.txt"
+
+treina() {   # nome  corrige  epocas  prefixo
+  timeout 420 v2/tools/incontainer.sh pt bash -c "cd /v2 && $4 env HCPA_CORRIGE=$2 OMP_NUM_THREADS=8 \
+      TORCHINDUCTOR_FX_GRAPH_CACHE=1 TORCHINDUCTOR_AUTOGRAD_CACHE=1 \
+      python3 -m torch.distributed.run --standalone --nproc_per_node 2 /v2/tests/corrige.py \
+      --approach hybrid_opt --data_dir /data/all-tfrec-v2 --dataset all-tfrec-v2 \
+      --results_dir /cc/tmp/res_$1 --cache_dir /cc/tmp/dados --run_id 0 --seed 1041121279 \
+      --epochs $3 --lr_scale sqrt --max_steps 40 $(args_de hybrid_opt)" > "${OUT}/$1.log" 2>&1
+}
+
+perfil() {   # braco corrige
+  local nome="nsys_$1"
+  echo "=== ${nome} $(date +%T)"
+  treina "${nome}" "$2" 3 "nsys profile -t cuda,nvtx,osrt -s cpu --cpuctxsw=process-tree --force-overwrite true -o /v2/${OUT#v2/}/${nome}"
+  echo "rc=$?"; grep -E "\[corrige\]|\[E00[0-9]|Traceback|Error" "${OUT}/${nome}.log" | head -6
+  v2/tools/incontainer.sh pt nsys export --type sqlite --force-overwrite true \
+    -o "/v2/${OUT#v2/}/${nome}.sqlite" "/v2/${OUT#v2/}/${nome}.nsys-rep" > /dev/null 2>&1 && echo "   sqlite ok"
+}
+
+freq() {   # braco corrige
+  local nome="freq_$1"
+  echo "=== ${nome} $(date +%T)"
+  treina "${nome}" "$2" 8 "" &
+  local p=$!
+  local t=0
+  until grep -q "\[E002/" "${OUT}/${nome}.log" 2>/dev/null || (( t > 3000 )) || ! kill -0 "${p}" 2>/dev/null; do
+    sleep 0.1; t=$((t + 1))
+  done
+  for g in "${G[@]}"; do
+    HCPA_ALVO="${NUC[${g}]}" HCPA_PRESO="${PRESO}" HCPA_MS=10 HCPA_SEG=8 HCPA_SAIDA="${OUT}" HCPA_NOME="${nome}_gpu${g}" \
+      python3 v2/tests/freq_cpu.py &
+  done
+  wait "${p}"; echo "rc=$?"
+  wait
+  grep -E "\[corrige\]|\[E00[0-9]|Traceback|Error" "${OUT}/${nome}.log" | head -10
+}
+
+# referencia sem treino (mesmos nucleos, GPUs paradas)
+for g in "${G[@]}"; do
+  HCPA_ALVO="${NUC[${g}]}" HCPA_PRESO="${PRESO}" HCPA_MS=10 HCPA_SEG=4 HCPA_SAIDA="${OUT}" HCPA_NOME="ocioso_gpu${g}" \
+    python3 v2/tests/freq_cpu.py
+done
+perfil ctrl 0
+perfil fix 1
+freq ctrl 0
+freq fix 1
+echo "== fim $(date +%T)"

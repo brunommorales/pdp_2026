@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# Causa da queda do clock da Grace (continuacao de gh200_energia.srm). No exclusivo, regulador padrao (performance).
+#   1. Em que camada o corte acontece: v2/tests/amostra_os.py le a cada 20 ms o teto/piso do cpufreq, os registros CPPC
+#      do firmware e o resfriamento termico do kernel, junto com o clock real (sondas de ciclos).
+#   2. Alcance: sondas no modulo da GPU 0 (nucleos 71 e 36) e no modulo da GPU 1 (143), ao mesmo tempo.
+#   3. 1 GPU x 2 GPUs: kernel de espera so na GPU 0 e nas GPUs 0 e 1; treino real com 1 e com 2 GPUs.
+#   4. Gatilho: so o contexto CUDA aberto; kernel de espera em 1%, 5%, 10%, 25%, 50% e 100% do tempo; 10% em
+#      pulsos lentos (100 ms a cada 1 s).
+#   sbatch -p ict-gh200 v2/tests/gh200_causa.srm
+# Saida: v2/results/gh200_host/causa_<particao>_<no>_<job>/
+#SBATCH -A avalgpu
+#SBATCH -J gh200_causa
+#SBATCH -N 1
+#SBATCH --exclusive
+#SBATCH --mem=0
+#SBATCH -t 00:55:00
+#SBATCH -o logs/gh200_causa_%j.out
+cd "${SLURM_SUBMIT_DIR}" || exit 1
+set -u
+OUT="v2/results/gh200_host/causa_${SLURM_JOB_PARTITION}_$(hostname)_${SLURM_JOB_ID}"
+mkdir -p "${OUT}"
+ARCH="$(uname -m)"
+LOCAL="/tmp/gh200_causa_${SLURM_JOB_ID}"
+mkdir -p "${LOCAL}/cc"
+rsync -a "v2/.cache/${ARCH}/" "${LOCAL}/cc/" 2>/dev/null || true
+export HCPA_V2_CACHE="${LOCAL}/cc"
+trap 'touch "${OUT}/pare"; kill $(jobs -p) 2>/dev/null; rm -rf "${LOCAL}"' EXIT
+expande() { python3 -c "import sys; s=set()
+for p in sys.argv[1].split(','):
+    a,_,b=p.partition('-'); s.update(range(int(a), int(b or a)+1))
+print(' '.join(map(str, sorted(s))))" "$1"; }
+agenda() { python3 -c "import time; print(f'{time.time() + $1:.3f}')"; }
+dorme_ate() { python3 -c "import time; time.sleep(max(0.0, $1 - time.time()))"; }
+soma() { python3 -c "print(f'{$1 + $2:.3f}')"; }
+no_da_gpu() { local b; b="$(nvidia-smi -i "$1" --query-gpu=pci.bus_id --format=csv,noheader | tr 'A-F' 'a-f')"; cat "/sys/bus/pci/devices/${b: -12}/numa_node"; }
+IFS=, read -r -a G <<< "${CUDA_VISIBLE_DEVICES}"
+no0="$(no_da_gpu "${G[0]}")"; no1="$(no_da_gpu "${G[1]}")"
+MOD0=($(expande "$(cat /sys/devices/system/node/node${no0}/cpulist)"))
+MOD1=($(expande "$(cat /sys/devices/system/node/node${no1}/cpulist)"))
+SONDAS=("${MOD0[-1]}" "${MOD0[36]}" "${MOD1[-1]}")     # 71, 36 (modulo da GPU 0) e 143 (modulo da GPU 1)
+C0="${MOD0[0]}-${MOD0[3]}"; C1="${MOD1[0]}-${MOD1[3]}"  # processos que alimentam as GPUs 0 e 1
+AMOS="$(expande "$(grep Cpus_allowed_list /proc/self/status | awk '{print $2}')" | awk '{print $NF}')"
+AMOS2=$((AMOS - 1))
+P="/v2/${OUT#v2/}"
+{
+  echo "== $(hostname) job ${SLURM_JOB_ID}  GPUs ${CUDA_VISIBLE_DEVICES}  $(date '+%F %T')"
+  echo "   GPU ${G[0]} no no ${no0}, GPU ${G[1]} no no ${no1}; sondas ${SONDAS[*]}; cargas ${C0} e ${C1}; amostradores ${AMOS} e ${AMOS2}"
+  for k in "${SONDAS[@]}"; do d=/sys/devices/system/cpu/cpu$k
+    echo "   cpu$k gov=$(cat $d/cpufreq/scaling_governor) min=$(cat $d/cpufreq/scaling_min_freq) max=$(cat $d/cpufreq/scaling_max_freq) hp=$(cat $d/acpi_cppc/highest_perf) np=$(cat $d/acpi_cppc/nominal_perf)"; done
+  echo "== zonas termicas (tipo, temperatura, pontos de disparo)"
+  for z in /sys/class/thermal/thermal_zone*; do
+    tr_=""; for tp in "${z}"/trip_point_*_temp; do [ -e "${tp}" ] || continue; n="${tp%_temp}"; tr_+=" $(cat "${n}_type" 2>/dev/null)=$(cat "${tp}")"; done
+    echo "   $(basename "${z}") $(cat "${z}/type") $(cat "${z}/temp") modo=$(cat "${z}/mode" 2>/dev/null) atraso_passivo=$(cat "${z}/passive_delay_ms" 2>/dev/null || cat "${z}/passive" 2>/dev/null)${tr_}"
+  done
+  echo "== dispositivos de resfriamento (tipo: quantidade, max_state, estados atuais)"
+  for d in /sys/class/thermal/cooling_device*; do echo "$(cat "${d}/type") $(cat "${d}/max_state") $(cat "${d}/cur_state")"; done | sort | uniq -c
+  echo "== ligacoes zona -> resfriamento"; ls -d /sys/class/thermal/thermal_zone0/cdev* 2>/dev/null | head; cat /sys/class/thermal/thermal_zone0/cdev0_trip_point 2>/dev/null
+} > "${OUT}/cabecalho.txt" 2>&1
+head -8 "${OUT}/cabecalho.txt"
+
+taskset -c "${AMOS}" v2/tools/incontainer.sh pt bash -c "cd /v2 && env HCPA_SAIDA=${P} HCPA_NOME=causa \
+    HCPA_SOQUETE=${no0} HCPA_SOQUETE_OUTRO=${no1} HCPA_PARE=${P}/pare python3 /v2/tests/amostra_energia.py" \
+    > "${OUT}/amostrador.log" 2>&1 &
+taskset -c "${AMOS2}" env HCPA_NUCLEOS="$(IFS=,; echo "${SONDAS[*]}")" HCPA_SAIDA="${OUT}" HCPA_NOME=causa \
+    HCPA_PARE="${OUT}/pare" python3 v2/tests/amostra_os.py > "${OUT}/amostrador_os.log" 2>&1 &
+sleep 10
+
+sondas() {   # nome segundos
+  local s ps=()
+  for s in "${SONDAS[@]}"; do
+    HCPA_NUCLEO="${s}" HCPA_SEG="$2" HCPA_NOME="$1_n${s}" HCPA_SAIDA="${OUT}" python3 v2/tests/ciclos.py > /dev/null & ps+=($!)
+  done
+  wait "${ps[@]}"
+  python3 -c "import json,sys
+for s in sys.argv[2:]:
+    r=json.load(open(f'${OUT}/$1_n{s}.json')); print(f'   n{s}: p05 {r[\"ghz_p05\"]} med {r[\"ghz_mediana\"]} <2,6 {r[\"frac_abaixo_2_6\"]}')" x "${SONDAS[@]}"
+}
+carga() {   # rotulo gpu nucleos modo duty periodo inicio
+  taskset -c "$3" v2/tools/incontainer.sh pt bash -c "cd /v2 && env CUDA_VISIBLE_DEVICES=$2 HCPA_MODO=$4 HCPA_DUTY=$5 \
+      HCPA_PERIODO_MS=$6 HCPA_SEG=10 HCPA_INICIO=$7 python3 /v2/tests/carga_modos.py" > "${OUT}/$1.log" 2>&1
+}
+cond() {   # nome gpus(nada|g0|g0g1) modo [duty] [periodo_ms]
+  local nome="$1" g="$2" modo="$3" duty="${4:-1}" per="${5:-100}" ini pids=()
+  ini="$(agenda 25)"
+  echo "=== ${nome} $(date +%T)"
+  [[ "${g}" == g0* ]] && { carga "${nome}_g0" "${G[0]}" "${C0}" "${modo}" "${duty}" "${per}" "${ini}" & pids+=($!); }
+  [[ "${g}" == g0g1 ]] && { carga "${nome}_g1" "${G[1]}" "${C1}" "${modo}" "${duty}" "${per}" "${ini}" & pids+=($!); }
+  dorme_ate "$(soma "${ini}" -4)"
+  sondas "${nome}" 18
+  (( ${#pids[@]} )) && wait "${pids[@]}"
+  grep -h "\[carga\]\|Error\|Traceback" "${OUT}/${nome}"_g*.log 2>/dev/null | head -4
+  echo "{\"nome\": \"${nome}\", \"gpus\": \"${g}\", \"modo\": \"${modo}\", \"duty\": ${duty}, \"periodo_ms\": ${per}, \"inicio\": ${ini}, \"seg\": 10}" >> "${OUT}/condicoes.jsonl"
+  sleep 5
+}
+args_de() { ( source v2/approaches/_common.env; source "v2/approaches/$1.env"; printf '%q ' "${ENGINE_ARGS[@]}" ) }
+treino() {   # nome n_gpus gpus nucleos
+  local nome="$1" ini p t=0
+  echo "=== ${nome} $(date +%T)"
+  ( timeout 600 taskset -c "$4" v2/tools/incontainer.sh pt bash -c "cd /v2 && env CUDA_VISIBLE_DEVICES=$3 \
+      HCPA_CORRIGE=0 OMP_NUM_THREADS=8 TORCHINDUCTOR_FX_GRAPH_CACHE=1 TORCHINDUCTOR_AUTOGRAD_CACHE=1 \
+      python3 -m torch.distributed.run --standalone --nproc_per_node $2 /v2/tests/corrige.py \
+      --approach hybrid_opt --data_dir /data/all-tfrec-v2 --dataset all-tfrec-v2 \
+      --results_dir /cc/tmp/res_${nome} --cache_dir /cc/tmp/dados --run_id 0 --seed 1041121279 \
+      --epochs 12 --lr_scale sqrt --max_steps 40 $(args_de hybrid_opt)" > "${OUT}/${nome}.log" 2>&1 ) & p=$!
+  until grep -q "\[E003/" "${OUT}/${nome}.log" 2>/dev/null || (( t > 4000 )) || ! kill -0 "${p}" 2>/dev/null; do sleep 0.1; t=$((t + 1)); done
+  ini="$(agenda 4)"
+  sondas "${nome}" 14
+  echo "{\"nome\": \"${nome}\", \"gpus\": \"treino$2\", \"modo\": \"hybrid_opt\", \"duty\": null, \"periodo_ms\": null, \"inicio\": ${ini}, \"seg\": 10}" >> "${OUT}/condicoes.jsonl"
+  wait "${p}"; grep -E "\[E0(0[0-9]|1[01])|Traceback|Error" "${OUT}/${nome}.log" | tail -4
+}
+
+cond parada nada -
+cond contexto g0 contexto
+cond espera_1gpu g0 espera
+cond espera_2gpus g0g1 espera
+cond pulso01 g0 pulso 0.01
+cond pulso05 g0 pulso 0.05
+cond pulso10 g0 pulso 0.10
+cond pulso25 g0 pulso 0.25
+cond pulso50 g0 pulso 0.50
+cond pulso10_lento g0 pulso 0.10 1000
+treino treino_1gpu 1 "${G[0]}" "${MOD0[0]}-${MOD0[11]}"
+treino treino_2gpus 2 "${G[0]},${G[1]}" "${MOD0[0]}-${MOD0[11]},${MOD1[0]}-${MOD1[11]}"
+cond parada_fim nada -
+touch "${OUT}/pare"; sleep 3
+echo "== fim $(date +%T)"

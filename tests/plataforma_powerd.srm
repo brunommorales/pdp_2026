@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# O que a plataforma expoe ao nvidia-powerd (so leitura): tipo de chassi (DMI), dispositivos ACPI da NVIDIA, estado do
+# servico. Rodar nos dois tipos de no:  sbatch -p ict-gh200 ...   sbatch -p ict-h100 --exclude=sdumont2nd2056 ...
+#SBATCH -A avalgpu
+#SBATCH -J plat_powerd
+#SBATCH -N 1
+#SBATCH --gpus-per-node=1
+#SBATCH --cpus-per-gpu=2
+#SBATCH -t 00:03:00
+#SBATCH -o logs/plat_powerd_%j.out
+echo "== $(hostname) $(uname -m) $(date '+%F %T')"
+for f in chassis_type chassis_vendor sys_vendor product_name board_name bios_vendor bios_version; do
+  echo "dmi ${f}: $(cat /sys/class/dmi/id/${f} 2>&1)"; done
+echo "== dispositivos ACPI da NVIDIA (hid)"
+for d in /sys/bus/acpi/devices/*; do h="$(cat "$d/hid" 2>/dev/null)"; case "$h" in NVDA*|*0820*) echo "$(basename "$d") hid=${h} status=$(cat "$d/status" 2>/dev/null) path=$(cat "$d/path" 2>/dev/null)";; esac; done | sort | uniq -c | head -40
+echo "== WMI (PNP0C14)"; ls /sys/bus/acpi/devices/ | grep -c PNP0C14; ls /sys/bus/wmi/devices/ 2>/dev/null | head
+echo "== power_supply"; ls /sys/class/power_supply/ 2>&1
+echo "== servico"; systemctl show nvidia-powerd.service -p ActiveState,SubState,ExecMainStatus,ActiveEnterTimestamp,InactiveEnterTimestamp
+echo "== soc0"; cat /sys/devices/soc0/family /sys/devices/soc0/soc_id 2>&1

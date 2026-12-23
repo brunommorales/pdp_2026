@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# VARIANTE de gh200_host.srm. Diagnostico do lado do host do PyTorch compilado + DDP: GH200 x H100 (mesmo script nas duas filas).
+#   sbatch -p ict-gh200 v2/tests/gh200_host.srm        sbatch -p ict-h100 v2/tests/gh200_host.srm
+# MEMORIA DO HOST. Hipotese: no GH200 a GPU usa as tabelas de pagina da CPU (ATS); cada munmap/madvise do
+# processo exige invalidar tambem a traducao do lado da GPU. O Python (arenas) e o glibc devolvem memoria ao
+# sistema o tempo todo, e o DDP cria mais objetos por passo. Testes (so variaveis de ambiente):
+#   malloc    glibc sem devolver memoria (MALLOC_TRIM/MMAP_THRESHOLD_ altos, TOP_PAD de 1 GiB)
+#   pymalloc  Python usando o malloc (PYTHONMALLOC=malloc) em vez das proprias arenas
+#   tcmalloc  LD_PRELOAD do tcmalloc_minimal do container
+#   gc        coleta de lixo do Python congelada na janela medida
+#   tudo      malloc + pymalloc + gc
+# Lote 8 (custo de host), 1 processo, sem DDP e com DDP; depois 2 GPUs com lote 96.
+#SBATCH -A avalgpu
+#SBATCH -J gh200_mem
+#SBATCH -N 1
+#SBATCH --gpus-per-node=4
+#SBATCH --cpus-per-gpu=12
+#SBATCH -t 01:30:00
+#SBATCH -o logs/gh200_mem_%j.out
+cd "${SLURM_SUBMIT_DIR}" || exit 1
+T0=$(date +%s)
+ARCH="$(uname -m)"
+OUT="v2/results/gh200_host/mem_${SLURM_JOB_PARTITION}_$(hostname)_${SLURM_JOB_ID}"
+mkdir -p "${OUT}"
+LOCAL="/tmp/gh200_host_${SLURM_JOB_ID}"
+mkdir -p "${LOCAL}/cc"
+rsync -a "v2/.cache/${ARCH}/" "${LOCAL}/cc/" 2>/dev/null || true
+export HCPA_V2_CACHE="${LOCAL}/cc"
+trap 'kill $(jobs -p) 2>/dev/null; rm -rf "${LOCAL}"' EXIT
+args_de() { ( source v2/approaches/_common.env; source "v2/approaches/$1.env"; printf '%q ' "${ENGINE_ARGS[@]}" ) }
+
+IFS=, read -r -a G <<< "${CUDA_VISIBLE_DEVICES}"
+{
+  echo "== $(hostname) ${SLURM_JOB_PARTITION} job ${SLURM_JOB_ID}  CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}  inicio $(date '+%F %T')"
+  echo "== nucleos do job: $(grep Cpus_allowed_list /proc/self/status | awk '{print $2}')"
+  for g in "${G[@]}"; do
+    bus="$(nvidia-smi -i "${g}" --query-gpu=pci.bus_id --format=csv,noheader 2>/dev/null | tr 'A-F' 'a-f')"
+    echo "   gpu ${g} ${bus} numa $(cat "/sys/bus/pci/devices/${bus: -12}/numa_node" 2>/dev/null)"
+  done
+  for d in /sys/devices/system/node/node*; do
+    [[ -s "${d}/cpulist" ]] && echo "   $(basename "${d}"): nucleos $(cat "${d}/cpulist")  mem $(grep MemTotal "${d}/meminfo" | awk '{print $4, $5}')  livre $(grep MemFree "${d}/meminfo" | awk '{print $4, $5}')"
+  done
+  echo "== ATS: uvm_ats_mode=$(cat /sys/module/nvidia_uvm/parameters/uvm_ats_mode 2>/dev/null) $(grep -i ats /proc/driver/nvidia/params 2>/dev/null | tr '\n' ' ') THP defrag=$(cat /sys/kernel/mm/transparent_hugepage/defrag 2>/dev/null)"
+  echo "== numa_balancing=$(cat /proc/sys/kernel/numa_balancing 2>/dev/null) THP=$(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null) pagina=$(getconf PAGESIZE)"
+  for c in $(grep Cpus_allowed_list /proc/self/status | awk '{print $2}' | tr ',' ' ' | sed 's/-[0-9]*//g'); do
+    echo "   cpu${c}: governor $(cat /sys/devices/system/cpu/cpu${c}/cpufreq/scaling_governor 2>/dev/null) freq $(cat /sys/devices/system/cpu/cpu${c}/cpufreq/scaling_cur_freq 2>/dev/null) max $(cat /sys/devices/system/cpu/cpu${c}/cpufreq/cpuinfo_max_freq 2>/dev/null)"
+  done
+  lscpu | grep -E "Model name|Socket|Core|Thread|NUMA node|L3|MHz" | head -14
+  nvidia-smi topo -m | head -8
+  echo "== processos mais ativos no no:"; ps -eo pid,user,psr,pcpu,comm --sort=-pcpu | head -12
+  echo "== carga: $(cat /proc/loadavg)"
+} | tee "${OUT}/cabecalho.txt"
+
+
+roda() {   # nome  cvd  modo  lote  limite_s  [env extra]
+  local nome=$1 cvd=$2 modo=$3 lote=$4 lim=$5 extra=${6:-}
+  local ng; ng=$(awk -F, '{print NF}' <<< "${cvd}")
+  if (( $(date +%s) - T0 + lim > 5300 )); then echo "=== ${nome}: PULADO (sem tempo)"; return; fi
+  echo "=== ${nome}: ${ng} GPU(s) [${cvd}] modo=${modo} lote=${lote} ${extra}  $(date +%T)"
+  nvidia-smi --query-gpu=timestamp,index,utilization.gpu,power.draw --format=csv,noheader,nounits -lms 500 \
+    > "${OUT}/gpu_${nome}.csv" 2>/dev/null &
+  local p_gpu=$!
+  timeout ${lim} v2/tools/incontainer.sh pt bash -c "cd /v2 && env CUDA_VISIBLE_DEVICES=${cvd} HCPA_MODO=${modo} \
+      HCPA_LOTE=${lote} HCPA_NOME=${nome} HCPA_SAIDA=/v2/${OUT#v2/} OMP_NUM_THREADS=8 TORCHINDUCTOR_FX_GRAPH_CACHE=1 \
+      TORCHINDUCTOR_AUTOGRAD_CACHE=1 ${extra} \
+      python3 -m torch.distributed.run --standalone --nproc_per_node ${ng} /v2/tests/gh200_host.py \
+      --approach hybrid_opt --data_dir /data/all-tfrec-v2 --results_dir /cc/tmp/res_${nome} --seed 1041121279 \
+      $(args_de hybrid_opt)" > "${OUT}/${nome}.log" 2>&1
+  echo "rc=$?"
+  kill "${p_gpu}" 2>/dev/null; wait "${p_gpu}" 2>/dev/null
+  grep -E "^\[res\]|Traceback|Error|error:" "${OUT}/${nome}.log" | head -6
+}
+A="${G[0]}"; B="${G[0]},${G[1]}"
+D1="HCPA_DDP1=1"
+MAL="MALLOC_TRIM_THRESHOLD_=68719476736 MALLOC_MMAP_THRESHOLD_=33554432 MALLOC_TOP_PAD_=1073741824"
+TC="LD_PRELOAD=/usr/lib/$(uname -m)-linux-gnu/libtcmalloc_minimal.so.4"
+TUDO="${MAL} PYTHONMALLOC=malloc HCPA_GC=0"
+FIX="HCPA_DDP_BCAST=0"
+roda base_L8        "${A}" ctrl  8 400
+roda malloc_L8      "${A}" ctrl  8 400 "${MAL}"
+roda pymalloc_L8    "${A}" ctrl  8 400 "${MAL} PYTHONMALLOC=malloc"
+roda tcmalloc_L8    "${A}" ctrl  8 400 "${TC}"
+roda gc_L8          "${A}" ctrl  8 400 "HCPA_GC=0"
+roda tudo_L8        "${A}" ctrl  8 400 "${TUDO}"
+roda ddp_L8         "${A}" ctrl  8 400 "${D1}"
+roda ddp_tudo_L8    "${A}" ctrl  8 400 "${D1} ${TUDO}"
+roda ddp_tc_L8      "${A}" ctrl  8 400 "${D1} ${TC}"
+roda ddpfix_tudo_L8 "${A}" noopt 8 400 "${D1} ${FIX} ${TUDO}"
+roda dois_L96          "${B}" ctrl  96 400
+roda dois_tudo_L96     "${B}" ctrl  96 400 "${TUDO}"
+roda dois_fix_L96      "${B}" noopt 96 400 "${FIX}"
+roda dois_fix_tudo_L96 "${B}" noopt 96 400 "${FIX} ${TUDO}"
+roda dois_fix_tc_L96   "${B}" noopt 96 400 "${FIX} ${TC}"
+roda um_L96            "${A}" ctrl  96 400
+roda um_tudo_L96       "${A}" ctrl  96 400 "${TUDO}"
+echo "== fim $(date +%T)"

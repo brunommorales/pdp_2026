@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Avalia cada modelo (treinado no HCPA ou no DDR/EyePACS) na validacao e no teste das duas bases.
+#   sbatch -p ict-gh200 [--dependency=afterok:<jobs de treino>] v2/cruzado/roda_inferencia.srm
+#SBATCH -A avalgpu
+#SBATCH -J cruz_inferencia
+#SBATCH -N 1
+#SBATCH --gpus-per-node=1
+#SBATCH --cpus-per-gpu=12
+#SBATCH -t 02:00:00
+#SBATCH -o logs/cruz_inferencia_%j.out
+cd "${SLURM_SUBMIT_DIR}" || exit 1
+export HCPA_V2_CACHE="${SLURM_TMPDIR:-/tmp}/cruz_${SLURM_JOB_ID}"      # imagens decodificadas so no disco local
+mkdir -p "${HCPA_V2_CACHE}"
+trap 'rm -rf "${HCPA_V2_CACHE}"' EXIT
+echo "== $(hostname) ${SLURM_JOB_PARTITION} $(date +%T)  livre local: $(df -BG --output=avail "${HCPA_V2_CACHE}" | tail -1)"
+v2/tools/incontainer.sh pt python3 /v2/cruzado/inferencia.py --cache /cc/dados ${ABORDAGENS:+--abordagens ${ABORDAGENS}}
+rc=$?
+echo "== fim $(date +%T) rc=${rc}"
+exit ${rc}

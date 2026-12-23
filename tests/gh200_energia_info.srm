@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Reconhecimento para o experimento do clock da Grace: o que o no expoe (regulador de frequencia, CPPC, sensores de
+# potencia e temperatura, limites de potencia do modulo) e se o Slurm consegue fixar o regulador da CPU
+# (--cpu-freq) e o clock da GPU (--gpu-freq) sem privilegio de administrador.
+#   sbatch -p ict-gh200 v2/tests/gh200_energia_info.srm
+# Saida: v2/results/gh200_host/energia_info_<particao>_<no>_<job>/
+#SBATCH -A avalgpu
+#SBATCH -J gh200_einfo
+#SBATCH -N 1
+#SBATCH --exclusive
+#SBATCH -t 00:10:00
+#SBATCH -o logs/gh200_einfo_%j.out
+cd "${SLURM_SUBMIT_DIR}" || exit 1
+OUT="v2/results/gh200_host/energia_info_${SLURM_JOB_PARTITION}_$(hostname)_${SLURM_JOB_ID}"
+mkdir -p "${OUT}"
+c="/sys/devices/system/cpu"
+cpu_info() {   # nucleo
+  local d="${c}/cpu$1/cpufreq"
+  echo "-- cpu$1 cpufreq"
+  for f in scaling_driver scaling_governor scaling_available_governors scaling_min_freq scaling_max_freq \
+           cpuinfo_min_freq cpuinfo_max_freq scaling_setspeed cpuinfo_avg_freq scaling_cur_freq; do
+    [ -e "${d}/${f}" ] && printf '   %-28s %s%s\n' "${f}" "$(cat "${d}/${f}" 2>&1)" "$([ -w "${d}/${f}" ] && echo '  [gravavel]')"
+  done
+  echo "-- cpu$1 acpi_cppc"
+  for f in "${c}/cpu$1"/acpi_cppc/*; do printf '   %-28s %s\n' "$(basename "${f}")" "$(cat "${f}" 2>&1)"; done
+}
+{
+  echo "== $(hostname) ${SLURM_JOB_PARTITION} job ${SLURM_JOB_ID}  GPUs ${CUDA_VISIBLE_DEVICES}  $(date '+%F %T')"
+  uname -r; grep PRETTY /etc/os-release
+  echo "perf_event_paranoid=$(cat /proc/sys/kernel/perf_event_paranoid)"
+  lscpu | grep -E "Model name|CPU max MHz|CPU min MHz|NUMA node[0-9]"
+  cpu_info 0; cpu_info 71
+  echo "-- governors distintos no no:"; cat ${c}/cpu*/cpufreq/scaling_governor | sort | uniq -c
+  echo "-- cpufreq boost:"; cat ${c}/cpufreq/boost 2>&1
+  echo "== hwmon"
+  for h in /sys/class/hwmon/hwmon*; do
+    echo "-- ${h}: $(cat "${h}/name" 2>/dev/null)  oem=$(cat "${h}/device/power1_oem_info" 2>/dev/null)"
+    for f in "${h}"/* "${h}"/device/power1_*; do
+      [ -f "${f}" ] && printf '   %-34s %s\n' "$(basename "${f}")" "$(head -c 120 "${f}" 2>&1 | tr '\n' ' ')"
+    done
+  done
+  echo "== thermal"
+  for z in /sys/class/thermal/thermal_zone*; do echo "   $(basename "${z}") $(cat "${z}/type" 2>/dev/null) $(cat "${z}/temp" 2>/dev/null) policy=$(cat "${z}/policy" 2>/dev/null)"; done
+  ls /sys/class/thermal/ | head -40
+  echo "== cpupower"; command -v cpupower && cpupower frequency-info 2>&1 | head -30
+  echo "== nvidia-smi campos"; nvidia-smi --help-query-gpu | grep -iE '^"(module|power|clocks_event|clocks_throttle|temperature|clocks\.)' | head -60
+  echo "== nvidia-smi perfis"; nvidia-smi -h 2>&1 | grep -iE "profile|power-smoothing|-pl |-lgc|-ac " | head
+  nvidia-smi workload-power-profile -l 2>&1 | head -20
+  nvidia-smi power-smoothing 2>&1 | head -5
+} > "${OUT}/no.txt" 2>&1
+nvidia-smi -q > "${OUT}/nvidia_smi_q.txt" 2>&1
+nvidia-smi -q -d POWER,TEMPERATURE,PERFORMANCE,CLOCK -i 0 > "${OUT}/nvidia_smi_gpu0.txt" 2>&1
+
+# o Slurm aplica --cpu-freq / --gpu-freq por passo (srun), com privilegio do slurmstepd
+passo() {   # rotulo opcoes...
+  local r="$1"; shift
+  echo "== srun $* ($r)"
+  srun -N1 -n1 -c 4 --gpus=1 --cpu-bind=cores "$@" bash -c '
+    n=$(grep Cpus_allowed_list /proc/self/status | awk "{print \$2}"); k=${n%%[-,]*}
+    echo "   nucleos ${n}; cpu${k}: gov=$(cat /sys/devices/system/cpu/cpu${k}/cpufreq/scaling_governor) min=$(cat /sys/devices/system/cpu/cpu${k}/cpufreq/scaling_min_freq) max=$(cat /sys/devices/system/cpu/cpu${k}/cpufreq/scaling_max_freq) setspeed=$(cat /sys/devices/system/cpu/cpu${k}/cpufreq/scaling_setspeed 2>/dev/null)"
+    echo "   GPU ${CUDA_VISIBLE_DEVICES}: $(nvidia-smi --query-gpu=clocks.applications.graphics,clocks.sm,clocks.max.sm,power.limit --format=csv,noheader)"
+  ' 2>&1
+}
+{
+  passo base
+  passo perf --cpu-freq=Performance
+  passo high --cpu-freq=High
+  passo user_max --cpu-freq=3384000
+  passo user_faixa "--cpu-freq=3384000-3384000:UserSpace"
+  passo gpu_high --gpu-freq=high,verbose
+  passo gpu_low --gpu-freq=low,verbose
+  passo depois
+} > "${OUT}/slurm_freq.txt" 2>&1
+echo "fim $(date +%T)" >> "${OUT}/slurm_freq.txt"

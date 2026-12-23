@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Configuracao do nvidia-powerd no no GH200 (so leitura): arquivos em /usr/share/nvidia/nvidia-powerd, politica D-Bus.
+#SBATCH -A avalgpu
+#SBATCH -J gh200_pdcfg
+#SBATCH -N 1
+#SBATCH --gpus-per-node=1
+#SBATCH --cpus-per-gpu=2
+#SBATCH -t 00:05:00
+#SBATCH -o logs/gh200_pdcfg_%j.out
+cd "${SLURM_SUBMIT_DIR}" || exit 1
+OUT="v2/results/gh200_host/powerd_cfg_$(hostname)_${SLURM_JOB_ID}"
+mkdir -p "${OUT}"
+ls -la /usr/share/nvidia/nvidia-powerd/ /usr/share/nvidia/files.d/ 2>&1
+cp -r /usr/share/nvidia/nvidia-powerd "${OUT}/" 2>&1
+for f in /usr/share/dbus-1/system.d/*nvidia* /etc/dbus-1/system.d/*nvidia* /usr/share/dbus-1/system-services/*nvidia*; do
+  [ -e "$f" ] && { echo "== $f"; cat "$f"; }
+done
+rpm -ql nvidia-driver-595.58.03 2>/dev/null | grep -iE "powerd|dbus" ; rpm -qa | grep -iE "^nvidia" | sort
+systemctl is-enabled nvidia-powerd.service
+for c in 0 71 72; do echo "cpu$c: $(for k in highest_perf nominal_perf lowest_nonlinear_perf lowest_perf nominal_freq lowest_freq reference_perf; do printf '%s=%s ' $k $(cat /sys/bus/cpu/devices/cpu$c/acpi_cppc/$k); done)"; done
+cat /sys/devices/soc0/family /sys/devices/soc0/soc_id /sys/devices/soc0/machine 2>&1
+ls /sys/class/power_supply/ 2>&1
+for h in /sys/class/hwmon/hwmon*; do [ -e "$h/name" ] && echo "$h $(cat $h/name) $(cat $h/temp1_input 2>/dev/null)"; done | head

@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# VARIANTE de gh200_host.srm. Diagnostico do lado do host do PyTorch compilado + DDP: GH200 x H100 (mesmo script nas duas filas).
+#   sbatch -p ict-gh200 v2/tests/gh200_host.srm        sbatch -p ict-h100 v2/tests/gh200_host.srm
+# Teste de INTERFERENCIA entre processos: dois treinos INDEPENDENTES (1 GPU cada, sem DDP e sem NCCL)
+# rodando ao mesmo tempo em GPUs diferentes do mesmo no, comparados com cada um sozinho e com o DDP.
+# Se cada um ficar bem mais lento do que sozinho, a perda vem da convivencia de dois processos no no
+# (driver, memoria, ligacao entre CPUs), nao do DDP. Lote 96 (como a bateria) e lote 8 (custo de host).
+#SBATCH -A avalgpu
+#SBATCH -J gh200_par
+#SBATCH -N 1
+#SBATCH --gpus-per-node=4
+#SBATCH --cpus-per-gpu=12
+#SBATCH -t 01:00:00
+#SBATCH -o logs/gh200_par_%j.out
+cd "${SLURM_SUBMIT_DIR}" || exit 1
+T0=$(date +%s)
+ARCH="$(uname -m)"
+OUT="v2/results/gh200_host/par_${SLURM_JOB_PARTITION}_$(hostname)_${SLURM_JOB_ID}"
+mkdir -p "${OUT}"
+LOCAL="/tmp/gh200_host_${SLURM_JOB_ID}"
+mkdir -p "${LOCAL}/cc"
+rsync -a "v2/.cache/${ARCH}/" "${LOCAL}/cc/" 2>/dev/null || true
+export HCPA_V2_CACHE="${LOCAL}/cc"
+trap 'kill $(jobs -p) 2>/dev/null; rm -rf "${LOCAL}"' EXIT
+args_de() { ( source v2/approaches/_common.env; source "v2/approaches/$1.env"; printf '%q ' "${ENGINE_ARGS[@]}" ) }
+
+IFS=, read -r -a G <<< "${CUDA_VISIBLE_DEVICES}"
+{
+  echo "== $(hostname) ${SLURM_JOB_PARTITION} job ${SLURM_JOB_ID}  CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}  inicio $(date '+%F %T')"
+  echo "== nucleos do job: $(grep Cpus_allowed_list /proc/self/status | awk '{print $2}')"
+  for g in "${G[@]}"; do
+    bus="$(nvidia-smi -i "${g}" --query-gpu=pci.bus_id --format=csv,noheader 2>/dev/null | tr 'A-F' 'a-f')"
+    echo "   gpu ${g} ${bus} numa $(cat "/sys/bus/pci/devices/${bus: -12}/numa_node" 2>/dev/null)"
+  done
+  for d in /sys/devices/system/node/node*; do
+    [[ -s "${d}/cpulist" ]] && echo "   $(basename "${d}"): nucleos $(cat "${d}/cpulist")  mem $(grep MemTotal "${d}/meminfo" | awk '{print $4, $5}')  livre $(grep MemFree "${d}/meminfo" | awk '{print $4, $5}')"
+  done
+  echo "== numa_balancing=$(cat /proc/sys/kernel/numa_balancing 2>/dev/null) THP=$(cat /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null) pagina=$(getconf PAGESIZE)"
+  for c in $(grep Cpus_allowed_list /proc/self/status | awk '{print $2}' | tr ',' ' ' | sed 's/-[0-9]*//g'); do
+    echo "   cpu${c}: governor $(cat /sys/devices/system/cpu/cpu${c}/cpufreq/scaling_governor 2>/dev/null) freq $(cat /sys/devices/system/cpu/cpu${c}/cpufreq/scaling_cur_freq 2>/dev/null) max $(cat /sys/devices/system/cpu/cpu${c}/cpufreq/cpuinfo_max_freq 2>/dev/null)"
+  done
+  lscpu | grep -E "Model name|Socket|Core|Thread|NUMA node|L3|MHz" | head -14
+  nvidia-smi topo -m | head -8
+  echo "== processos mais ativos no no:"; ps -eo pid,user,psr,pcpu,comm --sort=-pcpu | head -12
+  echo "== carga: $(cat /proc/loadavg)"
+} | tee "${OUT}/cabecalho.txt"
+
+
+um() {   # nome  gpu  lote  -> comando de um treino de 1 GPU (sem DDP), em segundo plano
+  v2/tools/incontainer.sh pt bash -c "cd /v2 && env CUDA_VISIBLE_DEVICES=$2 HCPA_MODO=ctrl HCPA_LOTE=$3 \
+      HCPA_NOME=$1 HCPA_SAIDA=/v2/${OUT#v2/} OMP_NUM_THREADS=8 TORCHINDUCTOR_FX_GRAPH_CACHE=1 \
+      TORCHINDUCTOR_AUTOGRAD_CACHE=1 python3 -m torch.distributed.run --standalone --nproc_per_node 1 \
+      /v2/tests/gh200_host.py --approach hybrid_opt --data_dir /data/all-tfrec-v2 --results_dir /cc/tmp/res_$1 \
+      --seed 1041121279 ${ARGS}" > "${OUT}/$1.log" 2>&1
+}
+ddp() {  # nome  cvd  lote
+  local ng; ng=$(awk -F, '{print NF}' <<< "$2")
+  v2/tools/incontainer.sh pt bash -c "cd /v2 && env CUDA_VISIBLE_DEVICES=$2 HCPA_MODO=ctrl HCPA_LOTE=$3 \
+      HCPA_NOME=$1 HCPA_SAIDA=/v2/${OUT#v2/} OMP_NUM_THREADS=8 TORCHINDUCTOR_FX_GRAPH_CACHE=1 \
+      TORCHINDUCTOR_AUTOGRAD_CACHE=1 python3 -m torch.distributed.run --standalone --nproc_per_node ${ng} \
+      /v2/tests/gh200_host.py --approach hybrid_opt --data_dir /data/all-tfrec-v2 --results_dir /cc/tmp/res_$1 \
+      --seed 1041121279 ${ARGS}" > "${OUT}/$1.log" 2>&1
+}
+fim() { grep -hE "^\[res\]|Traceback|Error" "${OUT}/$1.log" | head -4; }
+gpu_mon() { nvidia-smi --query-gpu=timestamp,index,utilization.gpu,power.draw --format=csv,noheader,nounits -lms 500 > "${OUT}/gpu_$1.csv" 2>/dev/null & echo $!; }
+ARGS="$(args_de hybrid_opt)"
+G0=${G[0]}; G1=${G[1]}; G2=${G[2]}
+
+for L in 96 8; do
+  echo "=== lote ${L}: sozinho na GPU 0 $(date +%T)"; m=$(gpu_mon so0_L${L}); timeout 300 um so0_L${L} ${G0} ${L}; kill $m; fim so0_L${L}
+  echo "=== lote ${L}: sozinho na GPU 1 $(date +%T)"; m=$(gpu_mon so1_L${L}); timeout 300 um so1_L${L} ${G1} ${L}; kill $m; fim so1_L${L}
+  echo "=== lote ${L}: DOIS INDEPENDENTES ao mesmo tempo (GPU 0 e GPU 1) $(date +%T)"; m=$(gpu_mon par01_L${L})
+  ( timeout 300 um par01a_L${L} ${G0} ${L} ) & pa=$!; ( timeout 300 um par01b_L${L} ${G1} ${L} ) & pb=$!; wait $pa $pb; kill $m
+  fim par01a_L${L}; fim par01b_L${L}
+  echo "=== lote ${L}: DDP 2 GPUs (0,1) $(date +%T)"; m=$(gpu_mon ddp01_L${L}); timeout 300 ddp ddp01_L${L} ${G0},${G1} ${L}; kill $m; fim ddp01_L${L}
+done
+echo "=== lote 96: DOIS INDEPENDENTES (GPU 0 e GPU 2) $(date +%T)"; m=$(gpu_mon par02_L96)
+( timeout 300 um par02a_L96 ${G0} 96 ) & pa=$!; ( timeout 300 um par02b_L96 ${G2} 96 ) & pb=$!; wait $pa $pb; kill $m
+fim par02a_L96; fim par02b_L96
+echo "== fim $(date +%T)"

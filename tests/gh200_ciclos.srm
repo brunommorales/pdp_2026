@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Clock REAL da CPU (contador de ciclos, v2/tests/ciclos.py) num nucleo do modulo da GPU 0, em cinco situacoes:
+#   gpu_parada   so a sonda (a CPU trabalha, nenhuma GPU em uso)
+#   gpu_outro    outra GPU (outro modulo no GH200) ocupada com matmul BF16 (v2/tests/carga_gpu.py)
+#   gpu_mesmo    a GPU do mesmo modulo ocupada com matmul BF16
+#   treino_ctrl  treino do CvT-13 opt. com 2 GPUs, motor sem mudanca (como na bateria)
+#   treino_fix   o mesmo treino com a correcao (optimize_ddp=False + broadcast_buffers=False, v2/tests/corrige.py)
+#   sbatch -p ict-gh200 v2/tests/gh200_ciclos.srm        sbatch -p ict-h100 v2/tests/gh200_ciclos.srm
+# Saida: v2/results/gh200_host/ciclos_<particao>_<no>_<job>/
+#SBATCH -A avalgpu
+#SBATCH -J gh200_ciclos
+#SBATCH -N 1
+#SBATCH --gpus-per-node=2
+#SBATCH --cpus-per-gpu=12
+#SBATCH -t 00:40:00
+#SBATCH -o logs/gh200_ciclos_%j.out
+cd "${SLURM_SUBMIT_DIR}" || exit 1
+ARCH="$(uname -m)"
+OUT="v2/results/gh200_host/ciclos_${SLURM_JOB_PARTITION}_$(hostname)_${SLURM_JOB_ID}"
+mkdir -p "${OUT}"
+LOCAL="/tmp/gh200_ciclos_${SLURM_JOB_ID}"
+mkdir -p "${LOCAL}/cc"
+rsync -a "v2/.cache/${ARCH}/" "${LOCAL}/cc/" 2>/dev/null || true
+export HCPA_V2_CACHE="${LOCAL}/cc"
+trap 'kill $(jobs -p) 2>/dev/null; rm -rf "${LOCAL}"' EXIT
+args_de() { ( source v2/approaches/_common.env; source "v2/approaches/$1.env"; printf '%q ' "${ENGINE_ARGS[@]}" ) }
+expande() { python3 -c "import sys; s=set()
+for p in sys.argv[1].split(','):
+    a,_,b=p.partition('-'); s.update(range(int(a), int(b or a)+1))
+print(' '.join(map(str, sorted(s))))" "$1"; }
+IFS=, read -r -a G <<< "${CUDA_VISIBLE_DEVICES}"
+PERM=($(expande "$(grep Cpus_allowed_list /proc/self/status | awk '{print $2}')"))
+bus="$(nvidia-smi -i "${G[0]}" --query-gpu=pci.bus_id --format=csv,noheader | tr 'A-F' 'a-f')"
+no="$(cat "/sys/bus/pci/devices/${bus: -12}/numa_node")"
+MOD=($(expande "$(cat /sys/devices/system/node/node${no}/cpulist)"))
+SEL=(); for c in "${MOD[@]}"; do [[ " ${PERM[*]} " == *" ${c} "* ]] && SEL+=("${c}"); done
+NUC="${SEL[-1]}"
+{
+  echo "== $(hostname) ${SLURM_JOB_PARTITION} job ${SLURM_JOB_ID}  GPUs ${CUDA_VISIBLE_DEVICES}  inicio $(date '+%F %T')"
+  echo "   GPU ${G[0]} no no NUMA ${no}; sonda no nucleo ${NUC}; perf_event_paranoid=$(cat /proc/sys/kernel/perf_event_paranoid)"
+  echo "   cpuinfo_max_freq do nucleo ${NUC}: $(cat /sys/devices/system/cpu/cpu${NUC}/cpufreq/cpuinfo_max_freq 2>/dev/null)"
+  lscpu | grep -E "Model name|CPU max MHz"
+  echo "== carga: $(cat /proc/loadavg)"
+} | tee "${OUT}/cabecalho.txt"
+sonda() { HCPA_NUCLEO="${NUC}" HCPA_SEG=8 HCPA_NOME="$1" HCPA_SAIDA="${OUT}" python3 v2/tests/ciclos.py; }
+carga() { v2/tools/incontainer.sh pt bash -c "cd /v2 && env CUDA_VISIBLE_DEVICES=$2 HCPA_SEG=$3 python3 /v2/tests/carga_gpu.py" > "${OUT}/$1.log" 2>&1; }
+treina() {   # nome corrige
+  timeout 420 v2/tools/incontainer.sh pt bash -c "cd /v2 && env HCPA_CORRIGE=$2 OMP_NUM_THREADS=8 \
+      TORCHINDUCTOR_FX_GRAPH_CACHE=1 TORCHINDUCTOR_AUTOGRAD_CACHE=1 \
+      python3 -m torch.distributed.run --standalone --nproc_per_node 2 /v2/tests/corrige.py \
+      --approach hybrid_opt --data_dir /data/all-tfrec-v2 --dataset all-tfrec-v2 \
+      --results_dir /cc/tmp/res_$1 --cache_dir /cc/tmp/dados --run_id 0 --seed 1041121279 \
+      --epochs 8 --lr_scale sqrt --max_steps 40 $(args_de hybrid_opt)" > "${OUT}/$1.log" 2>&1
+}
+espera_epoca() { local t=0; until grep -q "\[E002/" "$1" 2>/dev/null || (( t > 3000 )) || ! kill -0 "$2" 2>/dev/null; do sleep 0.1; t=$((t + 1)); done; }
+
+echo "=== gpu_parada $(date +%T)"; sonda gpu_parada
+echo "=== gpu_outro (GPU ${G[1]}) $(date +%T)"; ( carga c_outro "${G[1]}" 25 ) & p=$!; sleep 10; sonda gpu_outro; wait $p; grep "\[carga\]" "${OUT}/c_outro.log"
+echo "=== gpu_mesmo (GPU ${G[0]}) $(date +%T)"; ( carga c_mesmo "${G[0]}" 25 ) & p=$!; sleep 10; sonda gpu_mesmo; wait $p; grep "\[carga\]" "${OUT}/c_mesmo.log"
+for b in ctrl:0 fix:1; do
+  nome="treino_${b%%:*}"
+  echo "=== ${nome} $(date +%T)"
+  ( treina "${nome}" "${b##*:}" ) & p=$!
+  espera_epoca "${OUT}/${nome}.log" "${p}"
+  sonda "${nome}"
+  wait "${p}"; grep -E "\[corrige\]|\[E00[0-9]|Traceback|Error" "${OUT}/${nome}.log" | head -10
+done
+echo "=== gpu_parada_fim $(date +%T)"; sonda gpu_parada_fim
+echo "== fim $(date +%T)"

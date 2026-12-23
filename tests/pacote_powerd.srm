@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# De onde vem o nvidia-powerd (so leitura): pacote, data de instalacao, scripts do pacote, preset do systemd.
+#SBATCH -A avalgpu
+#SBATCH -J pkg_powerd
+#SBATCH -N 1
+#SBATCH --gpus-per-node=1
+#SBATCH --cpus-per-gpu=2
+#SBATCH -t 00:03:00
+#SBATCH -o logs/pkg_powerd_%j.out
+echo "== $(hostname) $(uname -m)"
+rpm -qf /usr/bin/nvidia-powerd
+rpm -q --qf '%{NAME}-%{VERSION}  instalado %{INSTALLTIME:date}  origem %{VENDOR} | %{PACKAGER} | %{URL}\n' nvidia-driver nvidia-open nvidia-driver-cuda cuda-toolkit 2>&1
+rpm -q --qf '%{SUMMARY}\n' nvidia-driver
+echo "== scripts do pacote nvidia-driver"; rpm -q --scripts nvidia-driver 2>&1 | head -40
+echo "== presets"; grep -rh nvidia /usr/lib/systemd/system-preset/ /etc/systemd/system-preset/ 2>/dev/null
+ls -l /etc/systemd/system/multi-user.target.wants/ 2>/dev/null | grep -i nvidia
+echo "== quem depende do nvidia-driver"; rpm -q --whatrequires nvidia-driver 2>&1 | head; rpm -qa | grep -iE "^cuda|cuda-drivers" | head
+echo "== historico do dnf (se legivel)"; ls -l /var/log/dnf.rpm.log 2>&1; grep -i "nvidia-driver-5" /var/log/dnf.rpm.log 2>/dev/null | tail -5
