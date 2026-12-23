@@ -23,16 +23,6 @@ detalhes de implementação.
 Todas seguem a mesma receita (`approaches/_common.env`): 200 épocas, lote de 96 imagens por
 GPU, AdamW, warmup seguido de cosseno e o mesmo aumento de dados.
 
-## Versões
-
-| Tag | Conteúdo |
-|---|---|
-| `v2.0-pdp` | código da v2, o mesmo que está na `main` |
-| `v1.1-pos-dissertacao` | código antigo (v1) com as correções feitas depois da bateria |
-| `v1.0-dissertacao` | código antigo (v1) como rodou na bateria da dissertação |
-
-Para usar uma versão antiga: `git checkout v1.0-dissertacao`.
-
 ## Arquivos principais
 
 | Caminho | Para que serve |
